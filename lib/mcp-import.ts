@@ -155,6 +155,9 @@ function withFilledPlaceholders(server: McpImportServer): McpServerConfig {
   if (paths.has(pathKey(["url"]))) config.url = "https://placeholder.invalid/";
   const oauth = config.oauth as Record<string, unknown> | undefined;
   if (oauth && paths.has(pathKey(["oauth", "callbackUrl"]))) delete oauth.callbackUrl;
+  if (oauth && paths.has(pathKey(["oauth", "authServerMetadataUrl"]))) {
+    oauth.authServerMetadataUrl = "https://placeholder.invalid/";
+  }
   return config as unknown as McpServerConfig;
 }
 

@@ -186,3 +186,7 @@ demo/            Статическое демо для GitHub Pages (см. demo
 ## Лицензия
 
 [MIT](../LICENSE)
+
+## Товарный знак
+
+[Pi — товарный знак](https://earendil.com/posts/pi-trademark-policy/) Earendil Inc. Этот проект не связан с Earendil Inc., не одобрен и не спонсируется этой компанией.

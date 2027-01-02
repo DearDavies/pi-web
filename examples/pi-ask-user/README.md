@@ -131,3 +131,7 @@ The card's answer comes from the browser, so the extension checks it as it
 checks the terminal's. The
 [author's guide](https://github.com/agegr/pi-web/blob/main/docs/integrations.md#web-cards-for-extension-tools-and-commands)
 has the card's whole API.
+
+## Trademark
+
+[Pi is a trademark](https://earendil.com/posts/pi-trademark-policy/) of Earendil Inc. This project is not affiliated with, endorsed by, or sponsored by Earendil Inc.

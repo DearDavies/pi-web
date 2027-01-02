@@ -186,3 +186,7 @@ demo/            發布到 GitHub Pages 的靜態瀏覽器示範（見 demo/READ
 ## 授權
 
 [MIT](../LICENSE)
+
+## 商標
+
+[Pi 是 Earendil Inc. 的商標](https://earendil.com/posts/pi-trademark-policy/)。本專案與 Earendil Inc. 沒有關聯，也未獲得其認可或贊助。

@@ -70,6 +70,7 @@ const STRINGS = {
     "footer.pi": "基于 <a href=\"https://github.com/earendil-works/pi\">pi</a> 构建。",
     "footer.releases": "版本发布",
     "footer.license": "MIT 许可证",
+    "footer.trademark": "<a href=\"https://earendil.com/posts/pi-trademark-policy/\">Pi 是 Earendil Inc. 的商标</a>。本项目与 Earendil Inc. 没有关联，也未获得其认可或赞助。",
   },
 };
 

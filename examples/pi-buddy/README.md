@@ -79,3 +79,7 @@ Open `dist/preview.html` in a browser with WebGL 2 to preview the bundled scene 
 The station combines solid meshes for the robot, equipment and tracks with procedurally generated 3D Gaussian splats for vegetation and weathering. Paint wear moves with the helmet and waist, and loose threads follow the edges of the scarf. The point view isolates these splats. No captured point cloud or external scene files are required.
 
 `src/splats.js` projects each Gaussian's covariance onto the orthographic camera plane and uses stochastic coverage for depth testing against the meshes. The shadow map and the light shafts share a moving canopy. Gusts travel across the meadow and move the hanging cables. The red scarf ripples in the wind and trails behind the robot as it walks. A butterfly lands on the moving helmet. `src/shading.js` uses the depth buffer to soften the near rails and distant canopy before adding grain and color quantization. The card caps rendering at 30 fps and pauses while offscreen.
+
+## Trademark
+
+[Pi is a trademark](https://earendil.com/posts/pi-trademark-policy/) of Earendil Inc. This project is not affiliated with, endorsed by, or sponsored by Earendil Inc.

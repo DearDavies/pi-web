@@ -186,3 +186,7 @@ See [AGENTS.md](./AGENTS.md) for the development notes and the topic notes in `d
 ## License
 
 [MIT](./LICENSE)
+
+## Trademark
+
+[Pi is a trademark](https://earendil.com/posts/pi-trademark-policy/) of Earendil Inc. This project is not affiliated with, endorsed by, or sponsored by Earendil Inc.

@@ -186,3 +186,7 @@ demo/            GitHub Pages で公開する静的デモ（demo/README.md を�
 ## ライセンス
 
 [MIT](../LICENSE)
+
+## 商標
+
+[Pi は Earendil Inc. の商標です](https://earendil.com/posts/pi-trademark-policy/)。本プロジェクトは Earendil Inc. と提携関係になく、同社の承認や後援も受けていません。

@@ -188,3 +188,7 @@ demo/            发布到 GitHub Pages 的静态演示站（见 demo/README.md�
 ## 许可证
 
 [MIT](../LICENSE)
+
+## 商标
+
+[Pi 是 Earendil Inc. 的商标](https://earendil.com/posts/pi-trademark-policy/)。本项目与 Earendil Inc. 没有关联，也未获得其认可或赞助。

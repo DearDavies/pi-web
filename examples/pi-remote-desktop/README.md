@@ -131,3 +131,7 @@ The driver is the one of [pi-roam-computer-use](https://github.com/badlogic/pi-r
 Mario Zechner (MIT, see `LICENSE`), pinned to the same commit on both systems. The licenses of the Rust
 packages in the Windows one are in `bin/driver-LICENSES`. The protocol, the player, the touch gestures
 and the input records are adapted from it, and `test/screen.fixture` is its recording.
+
+## Trademark
+
+[Pi is a trademark](https://earendil.com/posts/pi-trademark-policy/) of Earendil Inc. This project is not affiliated with, endorsed by, or sponsored by Earendil Inc.

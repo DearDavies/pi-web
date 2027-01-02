@@ -54,3 +54,7 @@ and sends the card its new props. Closing the tab is the card's `cancel()`:
 the command's `custom()` resolves and the board is gone.
 
 The game is not saved: a reload or a new session starts a new one.
+
+## Trademark
+
+[Pi is a trademark](https://earendil.com/posts/pi-trademark-policy/) of Earendil Inc. This project is not affiliated with, endorsed by, or sponsored by Earendil Inc.

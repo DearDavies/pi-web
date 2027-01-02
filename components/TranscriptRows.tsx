@@ -205,6 +205,8 @@ interface RowsProps extends TranscriptData {
   replied: boolean;
   /** A reply is being streamed right under the stretch: that bubble has the live time. */
   streamingBelow: boolean;
+  /** Something follows the stretch, or a run is about to add it: its last reply can be branched from too. */
+  followed: boolean;
 }
 
 /**
@@ -219,6 +221,7 @@ function sameRows(prev: RowsProps, next: RowsProps): boolean {
     || prev.anchored !== next.anchored
     || prev.replied !== next.replied
     || prev.streamingBelow !== next.streamingBelow
+    || prev.followed !== next.followed
     || prev.end - prev.start !== count
     || timestampBefore(prev, prev.start) !== timestampBefore(next, next.start)
   ) return false;
@@ -270,6 +273,7 @@ interface RowOptions {
   turnDurationMs?: number;
   withNotices?: boolean;
   withLabels?: boolean;
+  withBranch?: boolean;
 }
 
 const ownResults = new WeakMap<AgentMessage, Map<string, ToolResultMessage>>();
@@ -290,6 +294,20 @@ export function ownToolResults(message: AgentMessage, all: Map<string, ToolResul
   if (held?.size === own.size && [...own].every(([callId, result]) => held.get(callId) === result)) return held;
   ownResults.set(message, own);
   return own;
+}
+
+/**
+ * The entry a message sent from "Branch from here" goes after: a reply's last tool result, never
+ * one of several, so no call of the step is left without its result. None for the reply the session
+ * ends on (any message goes after that one), nor for a failed or stopped one, which the model never
+ * sees again.
+ */
+function branchEntryId({ messages, entryIds, end, followed }: RowsProps, idx: number): string | undefined {
+  const message = messages[idx];
+  if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return undefined;
+  let last = idx;
+  while (messages[last + 1]?.role === "toolResult") last++;
+  return followed || last < end - 1 ? entryIds[last] : undefined;
 }
 
 function renderRow(rows: RowsProps, idx: number, options: RowOptions = {}): ReactNode {
@@ -342,6 +360,7 @@ function renderRow(rows: RowsProps, idx: number, options: RowOptions = {}): Reac
       onEditContent={isUser ? context.onEditContent : undefined}
       onCancelEdit={isUser ? context.onCancelEdit : undefined}
       isEditing={isUser && context.editEntryId === entryId}
+      branchEntryId={options.withBranch === false ? undefined : branchEntryId(rows, idx)}
       showTimestamp={showTimestamp}
       prevTimestamp={timestampBefore(rows, idx)}
       sessionId={context.sessionId}
@@ -414,6 +433,7 @@ const TurnRows = memo(function TurnRows(props: TurnProps) {
           anchored={false}
           replied={replied}
           streamingBelow={rows.streamingBelow && piece.end === rows.end}
+          followed={rows.followed || piece.end !== rows.end}
         />,
       );
     }
@@ -493,6 +513,8 @@ function renderFinishedTurn(
       showTimestamp: false,
       withNotices,
       withLabels: false,
+      // Under the answer when there is one: both are the same entry.
+      withBranch: withNotices,
     }));
   }
 
@@ -658,6 +680,7 @@ export const TranscriptRows = memo(function TranscriptRows({
         anchored={turn.anchored}
         replied={false}
         streamingBelow={last && isStreaming}
+        followed={!last || live}
         display={displays[index]}
         recovery={last && !isStreaming ? recovery : undefined}
       />,

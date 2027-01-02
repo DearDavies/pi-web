@@ -293,8 +293,9 @@ export interface UseAgentSessionOptions {
   t: Translate;
 }
 
-// Session id -> user entry being edited. ChatWindow remounts per session, so a
-// pending edit lives here as long as that session's in-memory draft does.
+// Session id -> the user entry being edited, or the reply's entry being branched from.
+// ChatWindow remounts per session, so a pending edit lives here as long as that session's
+// in-memory draft does.
 const pendingHistoryEdits = new Map<string, string>();
 // The target lives only in this page, so its draft text is never stored: after
 // a reload the rewritten message would join the branch instead of forking it.
@@ -349,6 +350,7 @@ export interface ChatInputHandle {
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
   restoreSubmission: (text: string, images?: Array<{ data: string; mimeType: string }>, targetDraftKey?: string) => void;
+  focus: () => void;
 }
 
 export interface AttachedImage {
@@ -705,6 +707,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!session?.id) return;
     opts.chatInputRef?.current?.replaceMessage(message);
     setEdit(entryId);
+  }, [opts.chatInputRef, session?.id, setEdit]);
+  // A reply has no text to bring back, so the draft stays and goes after the step (#2664).
+  const handleBranchFrom = useCallback((entryId: string) => {
+    if (!session?.id) return;
+    setEdit(entryId);
+    opts.chatInputRef?.current?.focus();
   }, [opts.chatInputRef, session?.id, setEdit]);
   const cancelEdit = useCallback(() => setEdit(null), [setEdit]);
 
@@ -2079,7 +2087,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice, applyExtensionDisplays, applyLiveUsage, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onSessionForked, onSessionSwitched, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage, syncLiveModel]);
   handleAgentEventRef.current = handleAgentEvent;
 
-  /** `branchFrom`: the user entry this prompt replaces, on a branch of its own. */
+  /** `branchFrom`: the user entry this prompt replaces, or the entry it goes after, on a branch of its own. */
   const handleSend = useCallback(async (message: string, images?: SubmittedImage[], branchFrom = editEntryId) => {
     const trimmedMessage = message.trim();
     if (!trimmedMessage && !images?.length) return;
@@ -3056,6 +3064,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleRecallQueue,
     handleBuiltinSlashCommand,
     handleEditContent,
+    handleBranchFrom,
     // Present only while a history edit is pending.
     cancelEdit: editEntryId ? cancelEdit : undefined,
     addNotice,

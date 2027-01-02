@@ -36,6 +36,7 @@ import { GetStarted } from "./GetStarted";
 import { lastSeenNoModels, recordModelAvailability, showsModelOnboarding } from "@/lib/model-onboarding";
 import { ChatMinimap, minimapHasRows } from "./ChatMinimap";
 import { ContextWindowContext } from "./context-window";
+import { BranchFromContext } from "./branch-from";
 import { TranscriptRows, type TranscriptContext } from "./TranscriptRows";
 import { MobileMinimap } from "./MobileMinimap";
 import { QuoteSelectionPopover } from "./QuoteSelectionPopover";
@@ -471,7 +472,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     isNew,
     editEntryId,
     sessionIdRef, agentRunningRef,
-    handleSend, handleRetry, handleAbort, startSideChat, handleFork, forkIntoCwd, linkMissingCwd, handleEditContent, cancelEdit, handleModelChange,
+    handleSend, handleRetry, handleAbort, startSideChat, handleFork, forkIntoCwd, linkMissingCwd, handleEditContent, handleBranchFrom, cancelEdit, handleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     dismissCompactError,
     handleRecallQueue,
@@ -1084,6 +1085,8 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     searchEntryId, searchBlock,
     sideHistory.hasInherited, sideHistory.collapsed, toggleSideContext, rowElements,
   ]);
+  const onBranch = sessionBusy ? undefined : handleBranchFrom;
+  const branchFrom = useMemo(() => ({ pendingEntryId: editEntryId, onBranch, onCancel: cancelEdit }), [editEntryId, onBranch, cancelEdit]);
   const onRetry = sessionBusy || isCompacting || editEntryId ? undefined : handleRetry;
   const recovery = useMemo(() => ({ onCompact: handleCompact, isCompacting, compactError, onRetry }), [handleCompact, isCompacting, compactError, onRetry]);
   const visibleEarlierTurnCount = sideHistory.collapsed ? 0 : earlierTurnCount;
@@ -1316,6 +1319,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
       extensionUiWaiting={extensionUiWaiting}
       awaitsAnswer={awaitsAnswer}
       suggestion={editorSuggestion}
+      branching={Boolean(editEntryId)}
       onDismissSuggestion={dismissEditorSuggestion}
       onBuiltinCommand={handleBuiltinSlashCommand}
       soundEnabled={soundEnabled}
@@ -1429,17 +1433,19 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               </div>
             )}
             <ContextWindowContext.Provider value={contextUsage?.contextWindow}>
-              <TranscriptRows
-                context={transcriptContext}
-                {...shownRows}
-                toolClocks={toolClocks}
-                live={openTail}
-                isStreaming={isStreaming}
-                recovery={recovery}
-                lastUserRowRef={lastUserMsgRef}
-                attachRows={attachTranscriptRows}
-                attachGap={setGapRow}
-              />
+              <BranchFromContext.Provider value={branchFrom}>
+                <TranscriptRows
+                  context={transcriptContext}
+                  {...shownRows}
+                  toolClocks={toolClocks}
+                  live={openTail}
+                  isStreaming={isStreaming}
+                  recovery={recovery}
+                  lastUserRowRef={lastUserMsgRef}
+                  attachRows={attachTranscriptRows}
+                  attachGap={setGapRow}
+                />
+              </BranchFromContext.Provider>
             </ContextWindowContext.Provider>
             <RowsAboveAnchor from={olderRowsLanding || rowsFrom} gap={historyGap} gapReached={gapReachedRef} container={scrollContainerRef} rows={transcriptRowsRef} />
             <TurnScrollAnchor scroll={transcriptScroll} live={openTail} streaming={isStreaming && hasStreamingContent} />

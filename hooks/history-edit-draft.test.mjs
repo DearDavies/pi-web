@@ -73,5 +73,15 @@ test("a pending history edit keeps the session's draft out of storage until it i
   again.flush();
   flushStoredDrafts();
   assert.equal(storedText(), "rewritten again", "a cancelled edit leaves an ordinary draft");
+
+  // "Branch from here" (#2664) has no text to bring back: the draft stays, held the same way.
+  again.result.handleBranchFrom("r1");
+  again.flush();
+  assert.equal(again.result.editEntryId, "r1");
+  assert.equal(storedText(), null);
+  again.result.cancelEdit();
+  again.flush();
+  flushStoredDrafts();
+  assert.equal(storedText(), "rewritten again");
   again.unmount();
 });

@@ -179,6 +179,8 @@ interface Props {
   /** The next message an extension suggests, grey in the empty composer while no run streams. */
   suggestion?: string | null;
   onDismissSuggestion?: (suggestion: string) => void;
+  /** The message goes to an earlier point of the session ("Edit from here", "Branch from here"). */
+  branching?: boolean;
   /** Opens a prompt template from the `/` menu in the file viewer. */
   onOpenFile?: (filePath: string) => void;
   onLoadSlashCommands?: () => Promise<SlashCommandInfo[]> | SlashCommandInfo[];
@@ -493,7 +495,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
   slashCommands, slashCommandsLoading, onOpenFile, onLoadSlashCommands, onGetArgumentCompletions,
   extensionUiOpen = false, extensionUiWaiting = false, awaitsAnswer = false,
-  suggestion, onDismissSuggestion,
+  suggestion, onDismissSuggestion, branching = false,
   onBuiltinCommand,
   soundEnabled, onSoundToggle, onAudioUnlock,
   onPromptWithStreamingBehavior,
@@ -1120,7 +1122,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     : t(slashQuery ? "chat.matches" : "chat.commands", { count: filteredSlashCommands.length });
   const hasInputText = Boolean(value.trim());
   const holdsMessages = isStreaming && awaitsAnswer;
-  const shownSuggestion = !value && !isStreaming && !isCompacting && !extensionUiOpen && suggestion ? suggestion : null;
+  const shownSuggestion = !value && !branching && !isStreaming && !isCompacting && !extensionUiOpen && suggestion ? suggestion : null;
   const acceptSuggestion = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta || ta.value || !shownSuggestion) return;
@@ -2722,6 +2724,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 : isStreaming && (onSteer || onFollowUp)
                 ? t("chat.steerPlaceholder")
                 : isStreaming ? t("chat.agentPlaceholder")
+                : branching ? t("chat.branchingPlaceholder")
                 : shownSuggestion ?? t("chat.messagePlaceholder")
             }
             rows={1}

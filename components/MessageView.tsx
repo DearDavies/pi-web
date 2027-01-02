@@ -15,6 +15,7 @@ import type { Locale } from "@/lib/i18n/types";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { ContextWindowContext } from "./context-window";
+import { BranchFromContext } from "./branch-from";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { endedWithContextRoom, getAssistantErrorMessage, getThinkingPreview, hasAssistantAnswer, isAssistantAborted, isAssistantTruncated, isEmptyThinkingBlock, splitThinkingPieces } from "@/lib/message-display";
 import { imageSrc } from "@/lib/image-content";
@@ -238,6 +239,8 @@ interface Props {
   onEditContent?: (message: UserMessage, entryId: string) => void;
   onCancelEdit?: () => void;
   isEditing?: boolean;
+  /** The entry "Branch from here" under this reply starts after: its last tool result, or itself. */
+  branchEntryId?: string;
   showTimestamp?: boolean;
   prevTimestamp?: number;
   sessionId?: string;
@@ -309,6 +312,74 @@ const RECOVERY_BUTTON_STYLE: CSSProperties = {
 };
 
 /** A message's Copy action, the same on user, assistant and extension messages. */
+/** The message the next one branches from: the prompt being edited, or the reply it goes after. */
+const branchMark = (surface: string) => ({
+  background: `color-mix(in srgb, var(--accent) 14%, ${surface})`,
+  border: `1px solid color-mix(in srgb, var(--accent) 62%, ${surface})`,
+  boxShadow: "0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent)",
+});
+
+function CancelBranchButton({ onCancel }: { onCancel?: () => void }) {
+  const { t } = useI18n();
+  return (
+    <button
+      type="button"
+      onClick={onCancel}
+      title={t("i18n.cancel")}
+      aria-label={t("i18n.cancel")}
+      style={{ ...MESSAGE_ACTION_STYLE, color: "var(--accent)", fontWeight: 500 }}
+    >
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+        <path d="M6 6l12 12M18 6L6 18" />
+      </svg>
+      <span className="message-action-label">{t("i18n.cancel")}</span>
+    </button>
+  );
+}
+
+/** Sends the next message right after this reply, on a branch of its own (#2664). */
+function BranchFromButton({ entryId, visible }: { entryId: string; visible: boolean }) {
+  const { t } = useI18n();
+  const branchFrom = useContext(BranchFromContext);
+  if (!branchFrom) return null;
+  const { pendingEntryId, onBranch, onCancel } = branchFrom;
+  if (pendingEntryId === entryId) {
+    return (
+      <>
+        <CancelBranchButton onCancel={onCancel} />
+        {/* Drawn over the reply from here, so that the reply itself does not render again. */}
+        <span
+          aria-hidden="true"
+          data-branch-from=""
+          style={{ position: "absolute", inset: "-6px -8px", borderRadius: 12, pointerEvents: "none", ...branchMark("transparent") }}
+        />
+      </>
+    );
+  }
+  if (!onBranch) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => onBranch(entryId)}
+      title={t("chat.branchFromHereTitle")}
+      style={{
+        ...MESSAGE_ACTION_STYLE,
+        opacity: visible ? 1 : 0,
+        pointerEvents: visible ? "auto" : "none",
+        transition: "opacity 0.12s",
+      }}
+      onMouseEnter={(e) => { e.currentTarget.style.color = "var(--accent)"; }}
+      onMouseLeave={(e) => { e.currentTarget.style.color = "var(--text-dim)"; }}
+    >
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <polyline points="15 10 20 15 15 20" />
+        <path d="M4 4v7a4 4 0 0 0 4 4h12" />
+      </svg>
+      <span className="message-action-label">{t("chat.branchFromHere")}</span>
+    </button>
+  );
+}
+
 function MessageCopyButton({ text, visible = true }: { text: string; visible?: boolean }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -384,12 +455,12 @@ export function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlock, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, turnDurationMs, onRetry, onCompact, isCompacting, compactError }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlock, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, branchEntryId, showTimestamp, prevTimestamp, sessionId, writtenFiles, turnDurationMs, onRetry, onCompact, isCompacting, compactError }: Props) {
   if (message.role === "user") {
     return <UserMessageView message={message as UserMessage} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forkEntryId={entryId ?? forkEntryId} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlock={searchBlock} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onRetry={onRetry} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} branchEntryId={branchEntryId} searchBlock={searchBlock} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onRetry={onRetry} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -422,6 +493,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.onEditContent === next.onEditContent
     && prev.onCancelEdit === next.onCancelEdit
     && prev.isEditing === next.isEditing
+    && prev.branchEntryId === next.branchEntryId
     && prev.showTimestamp === next.showTimestamp
     && prev.prevTimestamp === next.prevTimestamp
     && prev.writtenFiles === next.writtenFiles
@@ -538,9 +610,9 @@ function UserMessageView({ message, cwd, sessionId, onOpenFile, entryId, onFork,
           style={{
             flex: 1,
             minWidth: 0,
-            background: isEditing ? "color-mix(in srgb, var(--accent) 14%, var(--user-bg))" : "var(--user-bg)",
-            border: isEditing ? "1px solid color-mix(in srgb, var(--accent) 62%, var(--user-bg))" : "1px solid var(--user-border, rgba(59,130,246,0.2))",
-            boxShadow: isEditing ? "0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent)" : undefined,
+            background: "var(--user-bg)",
+            border: "1px solid var(--user-border, rgba(59,130,246,0.2))",
+            ...(isEditing && branchMark("var(--user-bg)")),
             borderRadius: 12,
             padding: "8px 12px",
             fontSize: "calc(14px + var(--chat-font-size-offset, 0px))",
@@ -610,29 +682,7 @@ function UserMessageView({ message, cwd, sessionId, onOpenFile, entryId, onFork,
                    <span className="message-action-label">{t("i18n.editFromHere")}</span>
                 </button>
               )}
-              {canCancelEdit && (
-                <button
-                  type="button"
-                  onClick={onCancelEdit}
-                  title={t("i18n.cancel")}
-                  aria-label={t("i18n.cancel")}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 4,
-                    padding: "3px 8px", height: 22,
-                    background: "none", border: "none",
-                    borderRadius: 5,
-                    color: "var(--accent)",
-                    cursor: "pointer",
-                    fontSize: 11, fontWeight: 500,
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                    <path d="M6 6l12 12M18 6L6 18" />
-                  </svg>
-                  <span className="message-action-label">{t("i18n.cancel")}</span>
-                </button>
-              )}
+              {canCancelEdit && <CancelBranchButton onCancel={onCancelEdit} />}
               {canFork && (
                 <button
                   onClick={() => void withUploads(restored => onFork!(forkEntryId!, restored))}
@@ -712,6 +762,7 @@ function AssistantMessageView({
   prevTimestamp,
   sessionId,
   entryId,
+  branchEntryId,
   searchBlock,
   writtenFiles,
   turnDurationMs,
@@ -732,6 +783,7 @@ function AssistantMessageView({
   prevTimestamp?: number;
   sessionId?: string;
   entryId?: string;
+  branchEntryId?: string;
   searchBlock?: AssistantContentBlock;
   writtenFiles?: WrittenFile[];
   turnDurationMs?: number;
@@ -880,7 +932,7 @@ function AssistantMessageView({
     <div
       data-message-role="assistant"
       data-entry-id={entryId}
-      style={{ marginBottom: 16 }}
+      style={{ marginBottom: 16, position: "relative" }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
@@ -949,6 +1001,7 @@ function AssistantMessageView({
         {textContent && !isStreaming && (
           <MessageCopyButton text={stripAnsi(textContent)} visible={hovered} />
         )}
+        {branchEntryId && !isStreaming && <BranchFromButton entryId={branchEntryId} visible={hovered} />}
         {time && !isStreaming && (
           <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto", whiteSpace: "nowrap" }}>{time}</span>
         )}

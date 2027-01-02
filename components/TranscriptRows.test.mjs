@@ -139,6 +139,34 @@ test("Retry shows on the last turn alone, when it failed before running a tool (
   assert.deepEqual(offered([user("go"), failed()], { onRetry: null }), []);
 });
 
+test("a reply is branched from after its last tool result, and the session's last reply is not (#2664)", () => {
+  const offered = (messages, rest = {}) => {
+    const entryIds = messages.map((_, index) => `e${index}`);
+    const props = { ...propsFor({ messages, entryIds }), ...rest };
+    const html = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TranscriptRows, props)));
+    return [...html.matchAll(/<article id="(\w+)"[^>]* data-branch="(\w+)"/g)].map((match) => `${match[1]}>${match[2]}`);
+  };
+  const failed = { role: "assistant", content: [], stopReason: "error", errorMessage: "blocked", timestamp: 4 };
+  const two = { role: "assistant", content: [...call("a").content, ...call("b").content], timestamp: 2 };
+  // Parallel calls: after both results, whichever came last.
+  assert.deepEqual(offered([user("go"), two, result("b"), result("a"), failed]), ["e1>e3"]);
+  assert.deepEqual(offered([user("go"), call("a"), result("a"), call("b"), result("b")]), ["e1>e2"]);
+  assert.deepEqual(offered([user("go"), reply("one"), user("more"), reply("two")]), ["e1>e1"]);
+  // A reply split into its thinking and its answer offers it once, under the answer.
+  const split = { ...reply("one"), content: [{ type: "thinking", thinking: "hm" }, { type: "text", text: "one" }] };
+  assert.deepEqual(offered([user("go"), split, user("more"), reply("two")]), ["e1>e1"]);
+  assert.deepEqual(offered([user("go"), { ...reply("half"), stopReason: "aborted" }, user("more"), reply("two")]), []);
+});
+
+test("the next prompt makes the last reply one to branch from", async (t) => {
+  const view = await mount(t, history(1, 0));
+  const answer = () => view.rows().flatMap(function all(node) { return [node, ...(node.childNodes ?? []).flatMap(all)]; })
+    .find((node) => node.attributes?.id === "a0").attributes["data-branch"];
+  assert.equal(answer(), undefined);
+  await view.update(append(view.props, ["q1", user("more")], ["a1", reply("two")]));
+  assert.equal(answer(), "a0");
+});
+
 test("the folded header adds up the whole turn's cost, the answer's included (#2454)", () => {
   const costing = (message, total) => ({ ...message, usage: { cost: { total } } });
   const answer = costing({ ...reply("done"), content: [{ type: "thinking", thinking: "hm" }, { type: "text", text: "done" }] }, 0.1167);

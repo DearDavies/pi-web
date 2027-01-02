@@ -111,6 +111,14 @@ function appendPreviewText(current: string, value: unknown): string {
   return prefix + normalized.slice(0, remaining);
 }
 
+/** A tool call as pi's `/tree` names it: the tool, then its command, path or pattern, else its first text argument. */
+function toolCallLabel(call: Record<string, unknown>): string {
+  const args = isRecord(call.arguments) ? call.arguments : {};
+  const target = [args.command, args.path, args.file_path, args.pattern, ...Object.values(args)]
+    .find((value) => typeof value === "string" && value.trim());
+  return appendPreviewText(appendPreviewText("", call.name), target);
+}
+
 export function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
   if (entry.type !== "message" || !isRecord(entry.message) || typeof entry.message.role !== "string") {
     return undefined;
@@ -122,16 +130,22 @@ export function previewForEntry(entry: ProjectableEntry): BranchPreview | undefi
   const label = (value: unknown) => (messageRole === "user" && typeof value === "string" ? userMessageLabel(value) : value);
   let text = "";
   let hasImage = false;
+  let toolCall: Record<string, unknown> | undefined;
   if (typeof content === "string") {
     text = appendPreviewText(text, label(content));
   } else if (Array.isArray(content)) {
     for (const block of content) {
       if (!isRecord(block)) continue;
       if (block.type === "image") hasImage = true;
+      if (block.type === "toolCall") toolCall ??= block;
       if (block.type === "text") text = appendPreviewText(text, label(block.text));
       if (text.length > MAX_BRANCH_PREVIEW_LENGTH) break;
     }
   }
+
+  // A branch off a step starts at the next reply, often only a tool call or an error.
+  if (!text && toolCall) text = toolCallLabel(toolCall);
+  if (!text && messageRole === "assistant") text = appendPreviewText("", entry.message.errorMessage);
 
   if (text.length > MAX_BRANCH_PREVIEW_LENGTH) {
     text = `${sliceText(text, 0, MAX_BRANCH_PREVIEW_LENGTH)}…`;

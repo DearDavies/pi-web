@@ -67,6 +67,22 @@ test("JSX gets its tags colored and an ambiguous extension stays plain", async (
   assert.equal(await languageOf("plot.m"), "text");
 });
 
+test("extensionless filenames and dotfiles without extensions stay plain text and cannot open HTML preview", async () => {
+  for (const name of ["html", "md", "pdf", "docx", "go", "ts", "json", "c", ".html", ".md"]) {
+    assert.equal(await languageOf(name), "text", name);
+  }
+  assert.equal(await languageOf(".gitignore"), "bash");
+  assert.equal(await languageOf(".env"), "bash");
+
+  const plainHtml = path.join(root, "html");
+  const segments = plainHtml.replace(/\\/g, "/").split("/").filter(Boolean);
+  const preview = await GET(
+    new NextRequest("http://localhost/api/files/x?type=html-preview"),
+    { params: Promise.resolve({ path: segments }) },
+  );
+  assert.equal(preview.status, 400);
+});
+
 test("a binary file without a preview answers binary, never its bytes as text (#1401)", async () => {
   async function read(name, bytes) {
     const filePath = path.join(root, name);

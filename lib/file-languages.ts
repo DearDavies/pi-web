@@ -30,8 +30,10 @@ export const EXT_TO_LANGUAGE: Record<string, string> = {
 export function languageOfFile(path: string): string {
   const base = (path.split(/[/\\]/).pop() ?? "").toLowerCase();
   if (base === "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile";
-  if (base === ".env" || base.startsWith(".env.")) return "bash";
+  if (base === ".env" || base.startsWith(".env.") || base === ".gitignore") return "bash";
   if (base === "makefile" || base === "gnumakefile") return "makefile";
-  const extension = base.split(".").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return "text";
+  const extension = base.slice(dot + 1);
   return Object.hasOwn(EXT_TO_LANGUAGE, extension) ? EXT_TO_LANGUAGE[extension] : "text";
 }

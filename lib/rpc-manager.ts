@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, createEventBus, getAgentDir, initTheme, SessionManager, SettingsManager, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
-import { existsSync } from "fs";
+import { existsSync, statSync } from "fs";
 import { llamaCppExtension } from "./pi-sdk-internals";
 import { resolveVisibleModels, selectInitialModelScope } from "./model-scope";
 import { findDeferredModel, findDeferredStartupModel, rememberProviderModels } from "./deferred-provider-models";
@@ -13,7 +13,7 @@ import {
   preferUserPowerShellExtension,
   preferUserProjectCommandExtensions,
 } from "./project-command-env";
-import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readLatestSessionEntryId, resolveSessionPath, takeSessionManager } from "./session-reader";
+import { cacheSessionPath, catalogFirstMessage, dropSessionManagerCache, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readLatestSessionEntryId, resolveSessionPath, takeSessionManager } from "./session-reader";
 import { isBlankUserMessage } from "./message-display";
 import { sessionNotificationTitle } from "./session-fork-name";
 import { realPathOrResolved } from "./paths";
@@ -86,6 +86,7 @@ import {
 } from "./agent-session-wrapper";
 import { readSessionLifecycles, recordSessionStart } from "./rpc-session-lifecycle";
 import { refusal } from "./errors";
+import { createHeapGuard, watchHeap, type HeapGuard } from "./heap-guard";
 
 // The wrapper is in lib/agent-session-wrapper.ts; its public names stay importable from here.
 export { AgentSessionWrapper, MCP_WAIT_STOPPED_MESSAGE, SESSION_IDLE_TIMEOUT_MS, resolveActiveToolNames, resolveSessionIdleTimeoutMs, resolveSessionShutdownDeadlineMs } from "./agent-session-wrapper";
@@ -103,6 +104,7 @@ declare global {
   var __piStartingSessionCwds: Map<string, number> | undefined;
   /** The manager each start of a saved session builds on, until its wrapper registers. */
   var __piStartingManagers: Map<string, SessionManager> | undefined;
+  var __piHeapGuard: HeapGuard | undefined;
 }
 
 function getRegistry(): Map<string, AgentSessionWrapper> {
@@ -145,6 +147,37 @@ function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
   registry.set(sessionId, wrapper);
   wrapper.start();
   if (!wrapper.isChatOnly()) wrapper.beginExtensionBinding();
+  getHeapGuard().opened(fileBytes(wrapper.sessionFile));
+}
+
+function fileBytes(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0; // not written yet, or deleted
+  }
+}
+
+/** Room for running sessions when the heap is nearly full: idle ones close early (lib/heap-guard.ts). */
+function getHeapGuard(): HeapGuard {
+  if (!globalThis.__piHeapGuard) {
+    globalThis.__piHeapGuard = createHeapGuard({
+      closable: () => Array.from(getRegistry().values()).flatMap((session) => {
+        // A wrapper built before a hot reload lacks the method.
+        const usedAt = typeof session.closableSince === "function" ? session.closableSince() : null;
+        return usedAt === null ? [] : [{
+          usedAt,
+          bytes: fileBytes(session.sessionFile),
+          close: () => session.shutdown().catch((error) => {
+            console.error("[pi-web] failed to shut down idle session:", error instanceof Error ? error.message : error);
+          }),
+        }];
+      }),
+      dropCaches: dropSessionManagerCache,
+    });
+    watchHeap(globalThis.__piHeapGuard);
+  }
+  return globalThis.__piHeapGuard;
 }
 
 const SUBAGENT_CONTROLLER = createSubagentController({

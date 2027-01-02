@@ -238,6 +238,10 @@ const IDLE_RESET_EVENT_TYPES = new Set([
 ]);
 
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+/** A session used this recently does not close for memory. */
+const JUST_USED_MS = 2_000;
+/** Nor one whose page lost its event stream this recently: a reload or a dropped connection comes back. */
+const JUST_WATCHED_MS = 10_000;
 
 /**
  * Resolves the PI_WEB_IDLE_TIMEOUT_MS environment variable into a session idle
@@ -446,6 +450,9 @@ export class AgentSessionWrapper {
   private sessionReplacement: "fork" | "clone" | "new" | null = null;
   /** True while an extension's `ctx.switchSession()` is opening another session; leaves this session alive. */
   private switchingSession = false;
+  private openHolds = 0;
+  /** When the last page let go of the event stream. */
+  private lastWatchedAt = 0;
   /** The session an extension command's ctx.newSession() opened for this one; told to every stream that opens after. */
   private replacedBy: string | null = null;
   private agentRunNeedsCompletion = false;
@@ -731,6 +738,47 @@ export class AgentSessionWrapper {
   renewIdleTimer(): void {
     if (!this.isAlive()) return;
     this.resetIdleTimer();
+  }
+
+  /** Keeps this session from closing for memory while another one hands over to it; returns the release. */
+  holdOpen(): () => void {
+    this.openHolds += 1;
+    return () => {
+      this.openHolds -= 1;
+      this.renewIdleTimer();
+    };
+  }
+
+  /**
+   * When this session was last used, if it may close before its idle timeout because memory is
+   * short (lib/heap-guard.ts); otherwise null. Stricter than the idle timer, which starts over
+   * with every command: nothing may be under way or waiting here. Nor may a page hold its event
+   * stream: the page would reconnect at once and start the session again. Nor one not written yet
+   * (pi waits for a reply), as the composer opens for its commands: nothing could open it again.
+   */
+  closableSince(): number | null {
+    if (!this.isAlive() || this.isRunning() || this.listeners.size > 0) return null;
+    if (this.activeMutatingCommands > 0 || this.arrivingPromptCount > 0 || this.sessionReplacement || this.openHolds > 0) return null;
+    if (this.extensionBindingPromise && !this.extensionsBound && this.extensionBindingError === null) return null;
+    if (this.ui.pendingUiRequests.size > 0 || (this.inner.pendingMessageCount ?? 0) > 0) return null;
+    // Its request or page may still be on the way.
+    const usedAt = Math.max(this.idleLastResetAt ?? this.createdAt, this.lastWatchedAt);
+    if (Date.now() - usedAt < JUST_USED_MS || Date.now() - this.lastWatchedAt < JUST_WATCHED_MS) return null;
+    if (this.hasOutsideWork() || hasUnsettledSubagentRun(this.sessionId)) return null;
+    if (!existsSync(this.sessionFile)) return null;
+    return usedAt;
+  }
+
+  /**
+   * Work that holds this session from outside it. A subagent run that waits for a slot (or its MCP
+   * servers) holds this SDK session and will prompt it: disposing it now would leave that run on a
+   * dead session that records nothing (#1590).
+   */
+  private hasOutsideWork(): boolean {
+    return getLiveSubagentStatus(this.sessionId) !== undefined || hasActiveSessionLivenessProvider({
+      sessionId: this.sessionId,
+      sessionFile: this.sessionFile || undefined,
+    });
   }
 
   /**
@@ -1563,12 +1611,7 @@ export class AgentSessionWrapper {
     this.idleDeadlineAt = this.idleLastResetAt + timeoutMs;
     this.idleTimer = setTimeout(() => {
       this.idleDeadlineAt = null;
-      // A subagent run that waits for a slot (or its MCP servers) holds this SDK session and will
-      // prompt it: disposing it now would leave that run on a dead session that records nothing (#1590).
-      if (!this.forceShutdownOnIdle && (this.isRunning() || getLiveSubagentStatus(this.sessionId) !== undefined || hasActiveSessionLivenessProvider({
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile || undefined,
-      }))) {
+      if (!this.forceShutdownOnIdle && (this.isRunning() || this.hasOutsideWork())) {
         this.resetIdleTimer();
         return;
       }
@@ -1618,7 +1661,7 @@ export class AgentSessionWrapper {
     for (const event of this.completedToolEvents.values()) listener(event);
     for (const event of this.startupNotices ?? []) listener(event);
     return () => {
-      this.listeners.delete(listener);
+      if (this.listeners.delete(listener) && this.listeners.size === 0) this.lastWatchedAt = Date.now();
     };
   }
 
@@ -2765,10 +2808,12 @@ export class AgentSessionWrapper {
     const startNewSession = this.startNewSession;
     if (!startNewSession) return { cancelled: true };
     this.switchingSession = true;
+    let release: (() => void) | undefined;
     try {
       const next = target.id === this.sessionId
         ? this
         : await startNewSession(target.id, target.path, {});
+      release = next.holdOpen();
       await next.waitUntilReady();
       // Before withSession: what it starts there streams to a page already on it.
       // Unlike newSession/fork, this session stays alive (no `replacedBy`, no shutdown).
@@ -2786,6 +2831,7 @@ export class AgentSessionWrapper {
       }
       return { cancelled: false };
     } finally {
+      release?.();
       this.switchingSession = false;
     }
   }
@@ -2814,9 +2860,11 @@ export class AgentSessionWrapper {
     if (!startNewSession) return { cancelled: true };
     this.sessionReplacement = replacement;
     let replaced = false;
+    let release: (() => void) | undefined;
     try {
       const { newSessionId, newSessionFile } = create();
       const next = await startNewSession(newSessionId, newSessionFile, startOptions);
+      release = next.holdOpen();
       await next.waitUntilReady();
       if (options?.setup) {
         await options.setup(next.inner.sessionManager);
@@ -2835,6 +2883,7 @@ export class AgentSessionWrapper {
       }
       return { cancelled: false };
     } finally {
+      release?.();
       if (!replaced && this._alive) this.sessionReplacement = null;
     }
   }

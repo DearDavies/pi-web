@@ -816,6 +816,11 @@ export function invalidateSessionManagerCache(filePath?: string): void {
   clearSmHandoff(pathKey);
 }
 
+/** For a full heap: lets go of every cached read, but not of one that waits for its session's start. */
+export function dropSessionManagerCache(): void {
+  getSmCache().clear();
+}
+
 /**
  * The manager a read parsed, for the session's start to write through instead of parsing the
  * file again: only while the file is unchanged since that parse, and for the same path, since

@@ -1,10 +1,9 @@
 import {
-  CURRENT_SESSION_VERSION,
   SessionManager,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { closeSync, type Dirent, existsSync, fstatSync, openSync, readSync, statSync } from "fs";
-import { open, readdir } from "fs/promises";
+import { readdir } from "fs/promises";
 import { isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import type { AgentMessage, SessionEntry, SessionHeader, SessionInfo, SessionContext, SourceImageContent } from "./types";
 import { normalizeToolCalls } from "./normalize";
@@ -15,19 +14,26 @@ import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 import { resolveProject, type ProjectInfo } from "./worktree";
-import { readSubagentParentSessionId, readSubagentRun, SUBAGENT_META_TYPE, SUBAGENT_RESULT_TYPE, SUBAGENT_STATUS_TYPE } from "./subagents";
+import { readSubagentParentSessionId } from "./subagents";
 import { readSideRelation } from "./side-session";
-import { catalogFirstMessage, checkSessionMembership, listSessionsIncremental, scanSessionFileInfo, type ScannedSessionInfo } from "./session-list-scanner";
+import { catalogFirstMessage, checkSessionMembership, listSessionsIncremental, relistSessionFiles, scanSessionFileInfo, scannedRelation, type ScannedSessionInfo } from "./session-list-scanner";
+import { applySplices, listChangeOf, recordListChange } from "./list-splices";
+import { readSessionRelation, type ScannedRelation } from "./session-relation";
 import { SESSION_ID_PATTERN } from "./session-ui-state-shared";
 import { isRecord } from "./is-record";
 import { base64DecodedBytes } from "./image-content";
+import { cachedSessionView, fullEntriesOf, invalidateSessionView, loadSessionView, type SessionFileView } from "./session-view";
+import { computeLiveSessionStats } from "./session-stats";
+import { computeLiveSessionTotalActiveMs } from "./session-timing";
+import { readSessionTree } from "./project-tree";
+import { sessionFacts } from "./session-facts";
+
+export { fullEntriesOf };
 
 export { catalogFirstMessage, getAgentDir };
 
 const SESSION_HEADER_MAX_BYTES = 64 * 1024;
-const SESSION_RELATION_MAX_BYTES = 256 * 1024;
 const SESSION_RELATION_MAX_LINES = 2;
-const SESSION_RESULT_MAX_BYTES = 256 * 1024;
 // Bounded probe for the newest entry id; never reads a whole session file.
 const SESSION_TAIL_PROBE_MAX_BYTES = 64 * 1024;
 
@@ -145,30 +151,6 @@ export function readLatestSessionEntryId(filePath: string | undefined): string |
 }
 
 /**
- * What readSubagentRun() takes from a subagent's tail is its last result or
- * status entry, so only a line holding one of these is parsed: parsing every
- * line of the 256 KB tail was over a third of a cold list's ~400 ms on 1,195
- * subagent files. The type alone, whatever spaces another tool wrote before it.
- */
-const SUBAGENT_LIFECYCLE_MARKERS = [SUBAGENT_RESULT_TYPE, SUBAGENT_STATUS_TYPE].map((type) => JSON.stringify(type));
-
-function readSessionRelationEntries(filePath: string): SessionEntry[] {
-  const prefixEntries = parseSessionEntries(
-    readBoundedLines(filePath, SESSION_RELATION_MAX_BYTES, SESSION_RELATION_MAX_LINES).slice(1),
-  );
-  const isSubagent = prefixEntries.some((entry) => (
-    entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE
-  ));
-  if (!isSubagent) return prefixEntries;
-
-  return [
-    ...prefixEntries,
-    ...parseSessionEntries(readBoundedTailLines(filePath, SESSION_RESULT_MAX_BYTES)
-      .filter((line) => SUBAGENT_LIFECYCLE_MARKERS.some((marker) => line.includes(marker)))),
-  ];
-}
-
-/**
  * A session file's header, and the session it hangs under when it is a subagent's or a side
  * chat's. Reads two lines, not the file: pi-web writes the entry that names the parent right after
  * the header. A subagent's holds its prompt too, so that line is read whole however long it is.
@@ -182,24 +164,28 @@ export function readSessionHead(filePath: string): { header: SessionHeader; fami
   return { header, familyParentId };
 }
 
-export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
-  const uniqueCwds = [...new Set(sessions.map((s) => s.cwd).filter(Boolean))];
+async function resolveProjects(cwds: Iterable<string>): Promise<Map<string, ProjectInfo>> {
   const projectByCwd = new Map<string, ProjectInfo>();
-  await Promise.all(uniqueCwds.map(async (cwd) => {
+  await Promise.all([...cwds].map(async (cwd) => {
     projectByCwd.set(cwd, await resolveProject(cwd));
   }));
+  return projectByCwd;
+}
 
-  return sessions.map((session) => {
-    const project = session.cwd ? projectByCwd.get(session.cwd) : undefined;
-    const projectRoot = project?.projectRoot ?? session.cwd;
-    return {
-      ...session,
-      projectRoot,
-      projectKey: projectIdentityKey(projectRoot),
-      ...(project?.branch ? { branch: project.branch } : {}),
-      ...(project?.isWorktree ? { isWorktree: true } : {}),
-    };
-  });
+function withProjectInfo(session: SessionInfo, project: ProjectInfo | undefined): SessionInfo {
+  const projectRoot = project?.projectRoot ?? session.cwd;
+  return {
+    ...session,
+    projectRoot,
+    projectKey: projectIdentityKey(projectRoot),
+    ...(project?.branch ? { branch: project.branch } : {}),
+    ...(project?.isWorktree ? { isWorktree: true } : {}),
+  };
+}
+
+export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
+  const projectByCwd = await resolveProjects(new Set(sessions.map((s) => s.cwd).filter(Boolean)));
+  return sessions.map((session) => withProjectInfo(session, session.cwd ? projectByCwd.get(session.cwd) : undefined));
 }
 
 export function mergeSessionLists(
@@ -213,73 +199,19 @@ export function mergeSessionLists(
   return [...byId.values()].sort((a, b) => b.modified.localeCompare(a.modified));
 }
 
-type ScannedSubagent = NonNullable<ReturnType<typeof readSubagentRun>>;
-type ScannedSide = NonNullable<ReturnType<typeof readSideRelation>>;
-
-type ScannedRelation = { subagent: ScannedSubagent | null; side: ScannedSide | null };
-
 /**
- * A subagent's run or a side chat's parent, read from its file, per scanned
- * row. The scanner hands back the same row object while the file's size and
- * mtime stay the same and a new one once they change, so the row is the cache
- * key: every list rebuild re-read ~140 subagent files synchronously (~36 ms of
- * blocked event loop) though only the session that just ran had changed.
+ * `relation` is the scanner's (scannedRelation()): a subagent's run or a side
+ * chat's parent, read once per file version and kept in its index, so a list
+ * rebuild reads no session file for it.
  */
-const scannedSubagentRuns = new WeakMap<ScannedSessionInfo, ScannedRelation>();
-
-/**
- * The same, by path, size and mtime, for a row the scanner made anew over an
- * unchanged file: the summary listing's header-only row and the full listing's
- * row after it are two objects, and a cold start read every subagent file twice.
- */
-const relationsByPath = new Map<string, ScannedRelation & { size: number; mtimeMs: number }>();
-
-function resolveScannedSessionRelation(
-  scanned: ScannedSessionInfo,
-  pathToId: Map<string, string>,
-): { originSessionId?: string; subagent: ScannedSubagent | null; side: ScannedSide | null } {
-  const originSessionId = scanned.parentSessionPath
-    ? pathToId.get(sessionPathKey(scanned.parentSessionPath))
-    : undefined;
-  if (!scanned.parentSessionPath) return { originSessionId, subagent: null, side: null };
-
-  const cached = scannedSubagentRuns.get(scanned);
-  if (cached !== undefined) return { originSessionId, ...cached };
-  try {
-    const { size, mtimeMs } = statSync(scanned.path);
-    const known = relationsByPath.get(scanned.path);
-    let resolved: ScannedRelation;
-    if (known && known.size === size && known.mtimeMs === mtimeMs) {
-      resolved = { subagent: known.subagent, side: known.side };
-    } else {
-      const relationEntries = readSessionRelationEntries(scanned.path);
-      const subagent = readSubagentRun(relationEntries, scanned.id, scanned.path);
-      resolved = { subagent, side: subagent ? null : readSideRelation(relationEntries) };
-      relationsByPath.set(scanned.path, { ...resolved, size, mtimeMs });
-    }
-    scannedSubagentRuns.set(scanned, resolved);
-    return { originSessionId, ...resolved };
-  } catch {
-    // Malformed or concurrently removed session: read it again next time.
-    return { originSessionId, subagent: null, side: null };
-  }
-}
-
-/** Forget the relations of files a whole listing no longer holds. */
-function pruneRelationsByPath(scanned: readonly ScannedSessionInfo[]): void {
-  if (relationsByPath.size === 0) return;
-  const present = new Set(scanned.map((session) => session.path));
-  for (const path of relationsByPath.keys()) {
-    if (!present.has(path)) relationsByPath.delete(path);
-  }
-}
-
 function mapScannedSession(
   scanned: ScannedSessionInfo,
+  relation: ScannedRelation | undefined,
   pathToId: Map<string, string>,
+  originKey = scanned.parentSessionPath ? sessionPathKey(scanned.parentSessionPath) : undefined,
 ): SessionInfo {
   cacheSessionPath(scanned.id, scanned.path);
-  const { originSessionId, subagent, side } = resolveScannedSessionRelation(scanned, pathToId);
+  const originSessionId = originKey !== undefined ? pathToId.get(originKey) : undefined;
   const detailsPending = scanned.detailsPending === true;
   return {
     path: scanned.path,
@@ -291,10 +223,10 @@ function mapScannedSession(
     messageCount: scanned.messageCount,
     firstMessage: scanned.firstMessage,
     parentSessionId: originSessionId,
-    ...(subagent
-      ? { relation: { kind: "subagent" as const, parentSessionId: subagent.parentSessionId, profile: subagent.profile, description: subagent.description, status: subagent.status } }
-      : side
-        ? { relation: { kind: "side" as const, ...side } }
+    ...(relation?.kind === "subagent"
+      ? { relation: { kind: "subagent" as const, parentSessionId: relation.parentSessionId, profile: relation.profile, description: relation.description, status: relation.status } }
+      : relation?.kind === "side"
+        ? { relation: { kind: "side" as const, parentSessionId: relation.parentSessionId } }
         : scanned.parentSessionPath
           ? { relation: { kind: "fork" as const, ...(originSessionId ? { originSessionId } : {}) } }
           : {}),
@@ -303,10 +235,164 @@ function mapScannedSession(
   };
 }
 
-async function buildSessionList(scanned: ScannedSessionInfo[]): Promise<SessionInfo[]> {
-  const pathToId = new Map<string, string>();
-  for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
-  return attachSessionProjectInfo(scanned.map((session) => mapScannedSession(session, pathToId)));
+/** A built row and what it was built from besides its scanned row. */
+interface BuiltRow {
+  row: SessionInfo;
+  project: ProjectInfo | undefined;
+  /** The key of the path its origin id was looked up under, and the id found. */
+  originKey?: string;
+  originId?: string;
+}
+
+/**
+ * Rows by the scanned row they were built from. A row is reused only while
+ * its project and its origin id are still the ones it was built with, so a
+ * row built by any earlier build is right to reuse; entries go with their
+ * scanned rows.
+ */
+const builtRows = new WeakMap<ScannedSessionInfo, BuiltRow>();
+
+/** The last list built from a scan, kept so the next one rebuilds only the rows that changed. */
+interface BuiltList {
+  scanned: readonly ScannedSessionInfo[];
+  rows: SessionInfo[];
+  /** Session id by path key, over every row of `scanned`. */
+  pathToId: Map<string, string>;
+  /** Rows per cwd. */
+  cwds: Map<string, number>;
+  projects: Map<string, ProjectInfo>;
+  /**
+   * The rows of the build before: held until the next build, so what the route keeps per list
+   * (by list, weakly) is still there when it follows this build's splices from them.
+   */
+  previousRows?: SessionInfo[];
+  /** invalidateSessionPathCache() calls when it was built, and the path cache then. */
+  pathInvalidations: number;
+  pathCache: Map<string, string>;
+}
+
+declare global {
+  var __piSessionListBuild: BuiltList | undefined;
+  var __piSessionPathInvalidations: number | undefined;
+}
+
+function sameProject(a: ProjectInfo | undefined, b: ProjectInfo | undefined): boolean {
+  return a === b || (!!a && !!b && a.projectRoot === b.projectRoot && a.branch === b.branch && a.isWorktree === b.isWorktree);
+}
+
+/** How long the row loop of a build may run before it lets other requests in. */
+const BUILD_SLICE_MS = 8;
+
+/**
+ * The list's rows for a scan. The scanner hands back the same row object while
+ * its file is unchanged, and the splices that made its list from the one
+ * before, so a build redoes the path index and the cwd counts for those rows
+ * alone and, while no project or origin id changed, splices the new rows into
+ * the previous list; the others stay the earlier objects, whose JSON the list
+ * answer already holds. Rebuilding every row for one changed session cost
+ * ~170 ms of blocked event loop on 16,000 sessions.
+ */
+async function buildSessionList(scanned: readonly ScannedSessionInfo[], options: { keep?: boolean } = {}): Promise<SessionInfo[]> {
+  // A snapshot: builds may overlap (a summary and a full listing), each works from what it started with.
+  const previous = globalThis.__piSessionListBuild;
+  const change = previous && previous.scanned !== scanned ? listChangeOf(scanned) : undefined;
+  const delta = previous && change?.previous === previous.scanned
+    ? { splices: change.splices, removed: applySplices(previous.scanned, change.splices, (session) => session).removed }
+    : undefined;
+
+  let cwds: Map<string, number>;
+  let pathToId: Map<string, string>;
+  let changedKeys = false;
+  if (previous && previous.scanned === scanned) {
+    ({ cwds, pathToId } = previous);
+  } else if (previous && delta) {
+    const added = delta.splices.flatMap((splice) => splice.insert);
+    cwds = new Map(previous.cwds);
+    for (const session of delta.removed) {
+      if (!session.cwd) continue;
+      const count = (cwds.get(session.cwd) ?? 0) - 1;
+      if (count > 0) cwds.set(session.cwd, count);
+      else cwds.delete(session.cwd);
+    }
+    for (const session of added) {
+      if (session.cwd) cwds.set(session.cwd, (cwds.get(session.cwd) ?? 0) + 1);
+    }
+    // Only rows that came or went can change what a path key names.
+    const named = new Map<string, string | undefined>();
+    for (const session of delta.removed) named.set(sessionPathKey(session.path), undefined);
+    for (const session of added) named.set(sessionPathKey(session.path), session.id);
+    pathToId = previous.pathToId;
+    for (const [key, id] of named) {
+      if (pathToId.get(key) === id) continue;
+      // A copy: an overlapping build may still be reading the previous one.
+      if (pathToId === previous.pathToId) pathToId = new Map(previous.pathToId);
+      if (id === undefined) pathToId.delete(key);
+      else pathToId.set(key, id);
+    }
+    changedKeys = pathToId !== previous.pathToId;
+  } else {
+    cwds = new Map();
+    pathToId = new Map();
+    for (const session of scanned) {
+      if (session.cwd) cwds.set(session.cwd, (cwds.get(session.cwd) ?? 0) + 1);
+      pathToId.set(sessionPathKey(session.path), session.id);
+    }
+  }
+  const projects = await resolveProjects(cwds.keys());
+  const pathInvalidations = globalThis.__piSessionPathInvalidations ?? 0;
+  const pathCache = getPathCache();
+  const pathsKept = previous?.pathInvalidations === pathInvalidations && previous.pathCache === pathCache;
+  const projectsKept = !!previous && [...projects].every(([cwd, project]) => sameProject(previous.projects.get(cwd), project));
+  const record = (rows: SessionInfo[]) => {
+    if (options.keep !== false) {
+      globalThis.__piSessionListBuild = { scanned, rows, previousRows: previous?.rows, pathToId, cwds, projects, pathInvalidations, pathCache };
+    }
+    return rows;
+  };
+  if (previous?.scanned === scanned && pathsKept && projectsKept) return previous.rows;
+
+  const buildRow = (session: ScannedSessionInfo): SessionInfo => {
+    const project = session.cwd ? projects.get(session.cwd) : undefined;
+    const built = builtRows.get(session);
+    if (
+      built
+      && sameProject(built.project, project)
+      && (built.originKey === undefined || pathToId.get(built.originKey) === built.originId)
+    ) {
+      // A kept row skips mapScannedSession(), and so its cacheSessionPath():
+      // needed again only after a path was dropped from the cache.
+      if (!pathsKept && pathCache.get(session.id) !== session.path) cacheSessionPath(session.id, session.path);
+      return built.row;
+    }
+    const originKey = session.parentSessionPath ? sessionPathKey(session.parentSessionPath) : undefined;
+    const row = withProjectInfo(mapScannedSession(session, scannedRelation(session), pathToId, originKey), project);
+    builtRows.set(session, {
+      row,
+      project,
+      ...(originKey !== undefined ? { originKey, originId: pathToId.get(originKey) } : {}),
+    });
+    return row;
+  };
+
+  // The rows that changed, into the previous list: no other row's project,
+  // origin id or cached path can have changed.
+  if (previous && delta && pathsKept && projectsKept && !changedKeys) {
+    const { next, splices } = applySplices(previous.rows, delta.splices, buildRow);
+    recordListChange(next, previous.rows, splices);
+    return record(next);
+  }
+
+  const rows = new Array<SessionInfo>(scanned.length);
+  let sliceStart = performance.now();
+  for (let index = 0; index < scanned.length; index++) {
+    rows[index] = buildRow(scanned[index]);
+    // A first build makes every row: let other requests in between slices.
+    if ((index & 255) === 255 && performance.now() - sliceStart > BUILD_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = performance.now();
+    }
+  }
+  return record(rows);
 }
 
 /**
@@ -317,13 +403,73 @@ async function buildSessionList(scanned: ScannedSessionInfo[]): Promise<SessionI
  */
 export async function readSessionInfo(filePath: string): Promise<SessionInfo | null> {
   const scanned = await scanSessionFileInfo(filePath, catalogFirstMessage);
-  return scanned ? (await buildSessionList([scanned]))[0] ?? null : null;
+  if (!scanned) return null;
+  let relation: ScannedRelation | undefined;
+  if (scanned.parentSessionPath) {
+    try {
+      relation = await readSessionRelation(scanned.path, scanned.id);
+    } catch {
+      // Malformed or concurrently removed: shown as a fork, as the list does.
+    }
+  }
+  const projects = await resolveProjects(scanned.cwd ? [scanned.cwd] : []);
+  const pathToId = new Map([[sessionPathKey(scanned.path), scanned.id]]);
+  return withProjectInfo(mapScannedSession(scanned, relation, pathToId), scanned.cwd ? projects.get(scanned.cwd) : undefined);
 }
 
+/**
+ * What changed since the last list build: the session files invalidations
+ * named, or `all` after one that named none. At most CHANGED_PATHS_MAX paths;
+ * past that, a full listing is as cheap.
+ */
+interface SessionListChanges {
+  paths: Set<string>;
+  all: boolean;
+}
+
+const CHANGED_PATHS_MAX = 256;
+
+function takeSessionListChanges(): SessionListChanges {
+  const changes = globalThis.__piSessionListChanges ?? { paths: new Set(), all: false };
+  globalThis.__piSessionListChanges = { paths: new Set(), all: false };
+  return changes;
+}
+
+/** Adds the changes a build took to `changes`: one that failed puts them back. */
+function addSessionListChanges(changes: SessionListChanges, taken: SessionListChanges): void {
+  changes.all ||= taken.all;
+  for (const path of taken.paths) changes.paths.add(path);
+  if (changes.paths.size > CHANGED_PATHS_MAX) {
+    changes.all = true;
+    changes.paths.clear();
+  }
+}
+
+/**
+ * A list after invalidations that all named their files rescans only those
+ * (relistSessionFiles()); any other, or one FULL_LISTING_MS after the last
+ * full listing, stats every file. The open sessions' files are looked at too: a
+ * run appends all through and names its file only at its end.
+ *
+ * Builds may overlap, and the last one started is the one kept: it looks at what the
+ * unfinished ones took too, or a rename, fork or delete only they knew of stayed out of the
+ * list until its next full listing.
+ */
 async function loadAllSessions(): Promise<SessionInfo[]> {
-  const scanned = await listSessionsIncremental();
-  pruneRelationsByPath(scanned);
-  return buildSessionList(scanned);
+  const changes = takeSessionListChanges();
+  const loading = (globalThis.__piSessionListLoading ??= new Set());
+  for (const unfinished of loading) addSessionListChanges(changes, unfinished);
+  loading.add(changes);
+  try {
+    const openFiles = [...(globalThis.__piSessions?.values() ?? [])].flatMap(({ sessionFile }) => sessionFile || []);
+    const scanned = (changes.all ? null : await relistSessionFiles(changes.paths, openFiles)) ?? await listSessionsIncremental();
+    return await buildSessionList(scanned);
+  } catch (error) {
+    addSessionListChanges(globalThis.__piSessionListChanges ??= { paths: new Set(), all: false }, changes);
+    throw error;
+  } finally {
+    loading.delete(changes);
+  }
 }
 
 /**
@@ -332,7 +478,11 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
  * counts, names, and first messages afterwards.
  */
 export async function listSessionSummaries(): Promise<SessionInfo[]> {
-  return buildSessionList(await listSessionsIncremental({ deferDetails: true }));
+  const scanned = await listSessionsIncremental({ deferDetails: true });
+  // Header-only rows are replaced by the full listing that follows: kept as the build to
+  // start from, all 16,000 of a first start stayed alive through it and made its many
+  // collections a third dearer.
+  return buildSessionList(scanned, { keep: !scanned.some((session) => session.detailsPending) });
 }
 
 export async function listAllSessions(options: { force?: boolean; allowStale?: boolean } = {}): Promise<SessionInfo[]> {
@@ -394,6 +544,9 @@ declare global {
   var __piSessionListPromiseGeneration: number | undefined;
   var __piSessionListGeneration: number | undefined;
   var __piSessionListCache: { data: SessionInfo[]; ts: number; generation: number } | undefined;
+  var __piSessionListChanges: SessionListChanges | undefined;
+  /** What the list builds under way took, until each is done. */
+  var __piSessionListLoading: Set<SessionListChanges> | undefined;
 }
 
 const SESSION_LIST_CACHE_TTL_MS = 30_000;
@@ -482,8 +635,23 @@ function findSessionIdByPath(filePath: string): string | undefined {
   }
 }
 
-export function invalidateSessionListCache(): void {
+/**
+ * Mark the list stale. `changedPath`, the session file the caller changed,
+ * lets the next list rescan just that file (see loadAllSessions()); without
+ * one, the next list stats every file, as a delete, a move or a write to
+ * several files needs.
+ */
+export function invalidateSessionListCache(changedPath?: string): void {
   globalThis.__piSessionListGeneration = (globalThis.__piSessionListGeneration ?? 0) + 1;
+  const changes = (globalThis.__piSessionListChanges ??= { paths: new Set(), all: false });
+  if (!changedPath) changes.all = true;
+  else if (!changes.all) {
+    changes.paths.add(changedPath);
+    if (changes.paths.size > CHANGED_PATHS_MAX) {
+      changes.all = true;
+      changes.paths.clear();
+    }
+  }
   // The previous scan is kept, not discarded: it is no longer fresh, but it is
   // still a complete catalogue apart from sessions created moments ago. Callers
   // that pass `allowStale` read it instead of paying for a rebuild.
@@ -492,7 +660,7 @@ export function invalidateSessionListCache(): void {
 export function getSessionListVersion(): number {
   // Session files another process (the pi CLI) creates or deletes bump no
   // version. Every poll of the version may start a filename check instead.
-  void checkSessionMembership(defaultSessionsDir(), invalidateSessionListCache);
+  void checkSessionMembership(defaultSessionsDir(), () => invalidateSessionListCache());
   return globalThis.__piSessionListGeneration ?? 0;
 }
 
@@ -508,6 +676,11 @@ function getPathToIdCache(): Map<string, string> {
 
 // ---------------------------------------------------------------------------
 // Read-only SessionManager cache.
+//
+// The history routes read an idle session through its view (lib/session-view.ts,
+// `openSessionReader()`); this cache serves what needs every entry whole (a `#`
+// mention's transcript, the file routes' reference checks) and the files the
+// view leaves to pi.
 //
 // Opening a large session (SessionManager.open -> full JSONL parse + index
 // build) costs 150ms for a small session and ~1.1s for an 82MB one. Detail/
@@ -533,6 +706,9 @@ function getPathToIdCache(): Map<string, string> {
 //
 // A session's start takes the manager a read just parsed (takeSessionManager()),
 // a file over maxFileBytes included, which waits for it in a one-slot handoff.
+// A view cannot be handed over: pi has no public way to build a file-backed
+// manager from entries already read, so after a view the start parses. That is
+// why openSessionReader() reads a file this cache keeps through its manager.
 // ---------------------------------------------------------------------------
 
 interface SmCacheEntry {
@@ -630,8 +806,11 @@ export function invalidateSessionManagerCache(filePath?: string): void {
   if (filePath === undefined) {
     cache.clear();
     clearSmHandoff();
+    invalidateSessionView();
     return;
   }
+  // A file's view stays: it checks its file on every read and carries on over what a wrapper or
+  // a rename appends, where this cache's manager would be stale. A delete drops it.
   const pathKey = sessionPathKey(filePath);
   cache.delete(pathKey);
   clearSmHandoff(pathKey);
@@ -790,6 +969,8 @@ export function cacheSessionPath(sessionId: string, filePath: string): void {
 }
 
 export function invalidateSessionPathCache(sessionId: string): void {
+  // The next list build restores the paths of the sessions it still lists.
+  globalThis.__piSessionPathInvalidations = (globalThis.__piSessionPathInvalidations ?? 0) + 1;
   const pathCache = getPathCache();
   const reverseCache = getPathToIdCache();
   const filePath = pathCache.get(sessionId);
@@ -816,76 +997,91 @@ export function getSessionEntries(filePath: string): SessionEntry[] {
   return entries;
 }
 
-const SESSION_ENTRY_SCAN_CHUNK_BYTES = 1024 * 1024;
+/**
+ * What the history routes read a session file through: its view (lib/session-view.ts), whose
+ * entries are slim, or pi's SessionManager for a file the view leaves to pi. Whatever goes out
+ * in a reply is taken through `fullEntriesOf()`.
+ */
+export type SessionReader = SessionManager | SessionFileView;
+
+/**
+ * A session file for the history routes, kept between reads. A file this module's manager
+ * cache keeps (up to SM_CACHE_LIMITS.maxFileBytes) is read through that manager, as the start
+ * that follows a pick takes it instead of parsing again; a view there would only add its pass
+ * to the start's parse. A larger file, or one whose view is already kept, goes through its
+ * view (`loadSessionView()`): the manager of such a file is not kept, so every read would parse.
+ */
+export async function openSessionReader(filePath: string): Promise<SessionReader> {
+  const stats = sessionFileStats(filePath);
+  const cached = getSmCache().get(sessionPathKey(filePath));
+  if (stats && cached && cached.fingerprint === stats.fingerprint) return openSessionManager(filePath);
+  if (!stats || (stats.bytes <= SM_CACHE_LIMITS.maxFileBytes && !cachedSessionView(filePath))) {
+    return openSessionManager(filePath);
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const view = await loadSessionView(filePath);
+    if (!view) break;
+    await warmSessionReads(view);
+    // A delete of the parent, or a sync tool, may have put another file in its place during
+    // those: the view's bodies are at the old file's offsets. The routes answer with no await
+    // after this.
+    if (view.holds()) return view;
+  }
+  return openSessionManager(filePath);
+}
+
+const warming = new WeakMap<object, Promise<void>>();
+
+/**
+ * The folds over every entry that the first read of a view would run in one synchronous step
+ * (62 ms at 50,000 entries: the tree, the usage and active-time totals, the turns above the
+ * page), run once per view, each in a turn of its own. They are kept per state of the
+ * session, so the read that follows finds them done. Concurrent first reads wait for the same.
+ */
+function warmSessionReads(view: SessionFileView): Promise<void> {
+  let warm = warming.get(view);
+  if (!warm) {
+    warm = (async () => {
+      const steps = [
+        () => readSessionTree(view, true, () => sessionFacts(view).labels),
+        () => computeLiveSessionStats(view),
+        () => computeLiveSessionTotalActiveMs(view),
+        () => {
+          const leaf = view.getLeafEntry();
+          if (leaf) countTurnsBefore([leaf], (id) => view.getEntry(id));
+        },
+      ];
+      for (const step of steps) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        step();
+      }
+    })();
+    warming.set(view, warm);
+  }
+  return warm;
+}
+
+/**
+ * `openSessionReader()` that leaves the caches as they were, for a poll over many settled
+ * sessions: a kept manager when current, else a view nobody keeps, which no start takes.
+ */
+export async function peekSessionReader(filePath: string): Promise<SessionReader> {
+  const cached = getSmCache().get(sessionPathKey(filePath));
+  if (cached && cached.fingerprint === sessionFileFingerprint(filePath)) return cached.sm as SessionManager;
+  return (await loadSessionView(filePath, { keep: false })) ?? peekSessionManager(filePath);
+}
 
 /**
  * One entry of a session file by id, for routes that answer from a single entry (a deferred
- * thinking block or tool-result image).
- *
- * A file the read-only cache can hold goes through it, as every other read does. A larger one
- * is never cached, so opening it again for each lazy image re-parsed the whole file into the heap
- * (#1812); it is scanned line by line instead and only a line that contains the id as a JSON
- * string is parsed. A legacy file (header version below pi's current one) still goes through
- * `SessionManager`, whose migration gives entries their ids and rewrites the file.
+ * thinking block or tool-result image), through `openSessionReader()`: the cached manager of
+ * a file it keeps, else the entry's line alone through the file's view. A file the view leaves
+ * to pi (a legacy version, whose migration gives entries their ids) goes through `SessionManager`.
  */
 export async function readSessionEntry(filePath: string, entryId: string): Promise<SessionEntry | undefined> {
   if (!entryId) return undefined;
-  const stats = sessionFileStats(filePath);
-  if (stats === null || stats.bytes <= SM_CACHE_LIMITS.maxFileBytes) {
-    return openSessionManager(filePath).getEntry(entryId) as SessionEntry | undefined;
-  }
-  const header = readSessionHeader(filePath);
-  if (!header || (header.version ?? 1) < CURRENT_SESSION_VERSION) {
-    return openSessionManager(filePath).getEntry(entryId) as SessionEntry | undefined;
-  }
-  return scanSessionEntry(filePath, entryId);
-}
-
-async function scanSessionEntry(filePath: string, entryId: string): Promise<SessionEntry | undefined> {
-  // pi writes each entry with JSON.stringify, so its id appears as exactly this literal. Other
-  // lines may hold it too (a child's parentId, a label's targetId, text): the parse decides.
-  const needle = Buffer.from(JSON.stringify(entryId));
-  const handle = await open(filePath, "r");
-  try {
-    const chunk = Buffer.allocUnsafe(SESSION_ENTRY_SCAN_CHUNK_BYTES);
-    // Copies of the current line's earlier pieces when it spans reads (the next read reuses `chunk`).
-    let pending: Buffer[] = [];
-    for (;;) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      const data = chunk.subarray(0, bytesRead);
-      let lineStart = 0;
-      for (let newline = data.indexOf(0x0a); newline !== -1; newline = data.indexOf(0x0a, lineStart)) {
-        const entry = matchSessionEntryLine(pending, data.subarray(lineStart, newline), needle, entryId);
-        if (entry) return entry;
-        pending = [];
-        lineStart = newline + 1;
-      }
-      if (lineStart < data.length) pending.push(Buffer.from(data.subarray(lineStart)));
-    }
-    return matchSessionEntryLine(pending, Buffer.alloc(0), needle, entryId);
-  } finally {
-    await handle.close();
-  }
-}
-
-function matchSessionEntryLine(
-  pending: readonly Buffer[],
-  rest: Buffer,
-  needle: Buffer,
-  entryId: string,
-): SessionEntry | undefined {
-  const line = pending.length === 0 ? rest : Buffer.concat([...pending, rest]);
-  if (line.indexOf(needle) === -1) return undefined;
-  try {
-    // Malformed lines are skipped, as pi's loader skips them.
-    const entry: unknown = JSON.parse(line.toString("utf8"));
-    return isRecord(entry) && entry.type !== "session" && entry.id === entryId
-      ? entry as unknown as SessionEntry
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const reader = await openSessionReader(filePath);
+  const entry = reader.getEntry(entryId) as SessionEntry | undefined;
+  return entry ? fullEntriesOf(reader, [entry])[0] : undefined;
 }
 
 export function getLatestModelChange(entries: readonly SessionEntry[]): SessionContext["model"] {
@@ -974,12 +1170,26 @@ export interface BuildSessionContextOptions {
   deferUploads?: boolean;
   tail?: number;
   excludeLeaf?: boolean;
-  /** An older entry on the branch the page must reach (a search hit): `tail` counts from it. */
+  /**
+   * An older entry on the branch the page must reach (a search hit): `tail` counts from it. Far
+   * above the leaf, the page is a window around it instead, with a gap below (`gapAfter`).
+   */
   through?: string;
+  /**
+   * The newest entry of a part loaded above a gap. The page fills the gap below the leaf: from
+   * the leaf up, stopping at this entry, or with `down` from this entry toward the leaf.
+   */
+  gapAfter?: string;
+  down?: boolean;
   /** Session id used to build lazy URLs for historical images. */
   sessionId?: string;
   /** The live manager's `getEntry()`: the page walks only its own part of the branch. */
   getEntry?: EntryLookup;
+  /**
+   * The page's entries whole, when `entries` are a view's slim ones (`fullEntriesOf()`): the
+   * walk and the turn count read the slim entries, the messages are made from these.
+   */
+  fullEntries?: (page: readonly SessionEntry[]) => readonly SessionEntry[];
 }
 
 export function buildSessionContext(
@@ -991,15 +1201,17 @@ export function buildSessionContext(
   // History pages retain the original branch order, including compacted messages.
   // SDK context filtering can drop a page's messages when firstKeptEntryId is outside it.
   const getEntry = entryLookup(entries, options.getEntry);
-  const sliced = leafId === null ? [] : sliceActiveBranch(
+  const window = leafId === null || !tail || tail <= 0 ? undefined : sliceAcrossGap(entries, leafId ?? null, tail, options, getEntry);
+  const sliced = window?.page ?? (leafId === null ? [] : sliceActiveBranch(
     entries, leafId ?? null, tail && tail > 0 ? tail : entries.length, excludeLeaf, through, getEntry,
-  );
+  ));
   const hasMore = Boolean(tail && tail > 0 && sliced[0]?.parentId);
-  const turnsBefore = hasMore ? countTurnsBefore(sliced, getEntry) : 0;
+  // A page below a gap starts under loaded rows: nothing counts turns from it.
+  const turnsBefore = hasMore && !options.down ? countTurnsBefore(sliced, getEntry) : 0;
 
   // Convert messages and their IDs together to keep fork/navigation targets aligned.
   const converted: { message: AgentMessage; entryId: string }[] = [];
-  for (const entry of sliced) {
+  for (const entry of options.fullEntries ? options.fullEntries(sliced) : sliced) {
     const message = entryToUiMessage(entry, options);
     if (message) converted.push({ message, entryId: entry.id });
   }
@@ -1012,6 +1224,7 @@ export function buildSessionContext(
     oldestEntryId: sliced[0]?.id ?? null,
     hasMore,
     turnsBefore,
+    ...(window ? { gapAfter: window.gapAfter } : {}),
     ...getSessionSettings(entries, leafId, getEntry),
   };
 }
@@ -1131,6 +1344,8 @@ export function sliceActiveBranch(
   excludeLeaf = false,
   through?: string,
   getEntry?: EntryLookup,
+  /** An entry the page stops at, not taking it: the newest above a gap. */
+  stopAt?: string,
 ): readonly SessionEntry[] {
   if (tail <= 0) return entries;
   const byId = entryLookup(entries, getEntry);
@@ -1147,7 +1362,7 @@ export function sliceActiveBranch(
   // With `through`, the page goes down to that entry whatever its size, and the window counts from there.
   let reached = !through;
   let windowStart = 0;
-  while (current) {
+  while (current && current.id !== stopAt) {
     if (current.id === through) {
       reached = true;
       visible = 0;
@@ -1163,6 +1378,78 @@ export function sliceActiveBranch(
   chain.reverse();
   return chain;
 }
+/**
+ * A search hit further above the loaded rows than this many pages comes in a window of its own
+ * (`sliceAcrossGap()`); a nearer one in one page down to it, as the reader would page there.
+ */
+const NEAR_HIT_PAGES = 2;
+
+/** The branch strictly between `aboveId` and `belowId`, oldest first; undefined when `aboveId` is not above `belowId`. */
+function branchBetween(aboveId: string, belowId: string, getEntry: EntryLookup): SessionEntry[] | undefined {
+  const chain: SessionEntry[] = [];
+  let id = getEntry(belowId)?.parentId;
+  while (id && id !== aboveId) {
+    const entry = getEntry(id);
+    if (!entry) return undefined;
+    chain.push(entry);
+    id = entry.parentId;
+  }
+  return id ? chain.reverse() : undefined;
+}
+
+/**
+ * How many of `chain`'s first entries a page read downward takes: `tail` visible ones, or the
+ * raw cap. Never ending between a tool call and its results, nor before an empty reply
+ * (getBlankExchanges() reads it with what it answers).
+ */
+function pageDownLength(chain: readonly SessionEntry[], tail: number): number {
+  const rawCap = rawWindowCap(tail);
+  let visible = 0;
+  let length = 0;
+  while (length < chain.length && visible < tail && length < rawCap) {
+    if (countsTowardTail(chain[length])) visible++;
+    length++;
+  }
+  const continues = (entry: SessionEntry) => entry.type === "message"
+    && (entry.message.role === "toolResult" || isEmptyReply(entry.message as AgentMessage));
+  while (length < chain.length && continues(chain[length])) length++;
+  return length;
+}
+
+/**
+ * The pages that leave a gap in the loaded history, or fill one; undefined for an ordinary page.
+ * `leafId` is the oldest loaded entry below the gap (the page's `before`). `gapAfter` is what the
+ * page leaves between it and `leafId`: the newest entry above the gap, or null once it is closed.
+ */
+function sliceAcrossGap(
+  entries: readonly SessionEntry[],
+  leafId: string | null,
+  tail: number,
+  { through, gapAfter, down, excludeLeaf }: BuildSessionContextOptions,
+  getEntry: EntryLookup,
+): { page: readonly SessionEntry[]; gapAfter: string | null } | undefined {
+  if (!leafId || !excludeLeaf) return undefined;
+  if (gapAfter && down) {
+    const between = branchBetween(gapAfter, leafId, getEntry) ?? [];
+    const length = pageDownLength(between, tail);
+    return { page: between.slice(0, length), gapAfter: length < between.length ? between[length - 1].id : null };
+  }
+  if (gapAfter) {
+    const page = sliceActiveBranch(entries, leafId, tail, true, undefined, getEntry, gapAfter);
+    return { page, gapAfter: !page.length || page[0].parentId === gapAfter ? null : gapAfter };
+  }
+  if (!through) return undefined;
+  // A hit far up: the rows around it, not every row from it down to the loaded ones.
+  const between = branchBetween(through, leafId, getEntry);
+  if (!between) return undefined;
+  let visible = 0;
+  for (const entry of between) if (countsTowardTail(entry)) visible++;
+  if (visible <= NEAR_HIT_PAGES * tail && between.length <= NEAR_HIT_PAGES * rawWindowCap(tail)) return undefined;
+  const length = pageDownLength(between, tail);
+  const page = [...sliceActiveBranch(entries, through, Math.ceil(tail / 2), false, undefined, getEntry), ...between.slice(0, length)];
+  return { page, gapAfter: page[page.length - 1].id };
+}
+
 /** Whether `entryId` is `fromId` or one of its ancestors. */
 export function branchHolds(
   entries: readonly SessionEntry[],

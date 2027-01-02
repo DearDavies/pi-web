@@ -846,6 +846,7 @@ export const ruLocale: LocalePlugin = {
     "chat.openWrittenFile": "Открыть {name}",
     "chat.copyWrittenFilePath": "Копировать путь к {name}",
     "chat.loadEarlier": "Прокрутите вверх, чтобы загрузить предыдущие сообщения",
+    "chat.loadBetween": "Прокрутите, чтобы загрузить сообщения между ними",
     "chat.entryLabel": "Метка: {label}",
     "chat.scrollToLatest": "Прокрутить к последнему",
     "chat.extensionRequest": "запрос расширения",

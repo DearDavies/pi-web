@@ -84,7 +84,8 @@ export interface SubagentRuntimeDependencies {
   /** `parentModelRuntime`: a child's, so it reopens on the runtime it was spawned on. */
   reopenSession(sessionId: string, sessionFile: string, options?: { parentModelRuntime?: ModelRuntime }): Promise<HostSession>;
   resolveSessionPath(sessionId: string): Promise<string | null>;
-  invalidateSessionList(): void;
+  /** `sessionPath`: the file that changed, so the list rescans just that one. */
+  invalidateSessionList(sessionPath?: string): void;
   isBuiltInSubagentsEnabled?(): boolean;
 }
 
@@ -467,6 +468,13 @@ export function getLiveSubagentStatus(sessionId: string): SubagentRunInfo["statu
   return getSubagentRuns().get(sessionId)?.run.status;
 }
 
+/** Every live run's status, as one string that changes whenever getLiveSubagentStatus() would. */
+export function liveSubagentStatusKey(): string {
+  let key = "";
+  for (const [sessionId, stored] of getSubagentRuns()) key += `${sessionId}\0${stored.run.status}\0`;
+  return key;
+}
+
 function findSubagentModel(runtime: ModelRuntime, reference: string) {
   const slash = reference.indexOf("/");
   // `provider/modelId` is a hint, as in pi's `--model`: the whole text may also be one provider's
@@ -635,7 +643,9 @@ export function createSubagentController(
     const stored: StoredSubagentExecution = { run: initialRun, completion, abortRequested: false, dispatchedAt: Date.now() };
     getSubagentRuns().set(sessionId, stored);
     onUpdate?.(initialRun);
-    dependencies.invalidateSessionList();
+    // What the list shows of a run is read from the child's own file.
+    const invalidateSessionList = () => dependencies.invalidateSessionList(initialRun.sessionPath || undefined);
+    invalidateSessionList();
 
     const handleParentAbort = () => {
       stored.abortRequested = true;
@@ -655,7 +665,7 @@ export function createSubagentController(
       stored.run = result;
       onUpdate?.(result);
       getSubagentRuns().delete(sessionId);
-      dependencies.invalidateSessionList();
+      invalidateSessionList();
       return result;
     };
 
@@ -668,7 +678,7 @@ export function createSubagentController(
       stored.run = { ...stored.run, status: "running" };
       manager.appendCustomEntry(SUBAGENT_STATUS_TYPE, { version: 1, status: "running" });
       onUpdate?.(stored.run);
-      dependencies.invalidateSessionList();
+      invalidateSessionList();
       const limiter = installTurnLimiter(inner, stored, turnLimit);
       let result: SubagentRunInfo;
       // A resumed child's earlier runs are on the same branch; only this run's answers are its result.
@@ -711,7 +721,7 @@ export function createSubagentController(
       try {
         return await runToResult();
       } finally {
-        if (dropSubagentRun(sessionId, stored)) dependencies.invalidateSessionList();
+        if (dropSubagentRun(sessionId, stored)) invalidateSessionList();
       }
     };
     const finishQueuedAbort = async () => {
@@ -719,7 +729,7 @@ export function createSubagentController(
       try {
         resolveCompletion(await settle({ ...initialRun, status: "aborted", completedAt: new Date().toISOString() }));
       } finally {
-        if (dropSubagentRun(sessionId, stored)) dependencies.invalidateSessionList();
+        if (dropSubagentRun(sessionId, stored)) invalidateSessionList();
       }
     };
 
@@ -729,17 +739,17 @@ export function createSubagentController(
         if (state === "queued") manager.appendCustomEntry(SUBAGENT_STATUS_TYPE, { version: 1, status: "queued" });
         stored.run = { ...stored.run, status: state };
         onUpdate?.(stored.run);
-        dependencies.invalidateSessionList();
+        invalidateSessionList();
       }, finishQueuedAbort);
     } catch (error) {
       signal?.removeEventListener("abort", handleParentAbort);
-      if (dropSubagentRun(sessionId, stored)) dependencies.invalidateSessionList();
+      if (dropSubagentRun(sessionId, stored)) invalidateSessionList();
       throw error;
     }
     stored.cancelQueued = queued.cancel;
     if (stored.abortRequested) queued.cancel();
     void queued.promise.then(resolveCompletion, (error) => {
-      if (dropSubagentRun(sessionId, stored)) dependencies.invalidateSessionList();
+      if (dropSubagentRun(sessionId, stored)) invalidateSessionList();
       resolveCompletion({ ...initialRun, status: "failed", completedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
     });
     return { run: stored.run, completion };

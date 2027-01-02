@@ -7,7 +7,7 @@ import { useBackToClose } from "@/hooks/useBackToClose";
 import { useI18n } from "@/hooks/useI18n";
 import { useTurnNavigation } from "@/hooks/useTurnNavigation";
 import { focusModalPanel, listenForStackedDialogEscape } from "@/lib/stacked-dialog";
-import { ChatMinimapTurnsList } from "./ChatMinimap";
+import { ChatMinimapTurnsList, type MinimapGap } from "./ChatMinimap";
 import styles from "./MobileMinimap.module.css";
 
 interface Props {
@@ -23,6 +23,7 @@ interface Props {
   rowElements: ReadonlyMap<string, HTMLDivElement>;
   /** Turns of the branch the server has not sent yet: numbers continue from it (#791). */
   turnsBefore: number;
+  gap?: MinimapGap;
   turnAnchors: readonly boolean[];
   messageLabels?: readonly (readonly string[] | undefined)[];
 }
@@ -41,6 +42,7 @@ export const MobileMinimap = memo(function MobileMinimap({
   messageKeys,
   rowElements,
   turnsBefore,
+  gap,
   turnAnchors,
   messageLabels,
 }: Props) {
@@ -124,6 +126,7 @@ export const MobileMinimap = memo(function MobileMinimap({
           touch
           nodes={allNodes}
           turnsBefore={turnsBefore}
+          gap={gap}
           activeIndex={activeIndex}
           emptyLabel={t("chatMinimap.empty")}
           onEarlier={() => {

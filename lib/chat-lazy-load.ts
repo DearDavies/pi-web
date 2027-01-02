@@ -141,6 +141,52 @@ export function getPromptAnchorSpacerHeight(
   ));
 }
 
+/**
+ * Where the loaded history is not one stretch: a search hit far up loads the rows around it,
+ * not every row down to the tail that follows the session (`sliceAcrossGap()` in
+ * lib/session-reader.ts). The rows above the gap and the tail below it are each a stretch of the
+ * branch; the history's cursor, `hasMore` and `turnsBefore` are those of the stretch above.
+ */
+export interface HistoryGap {
+  /** The newest entry above the gap: a page down from it fills the gap. */
+  after: string;
+  /** The tail's oldest entry: a page up from it fills the gap from below. */
+  before: string;
+  /** The entry id of the tail's first message: where the loaded messages split. */
+  tailStart: string;
+  /** Turns on the branch above the tail (the minimap numbers the tail's turns from it). */
+  turnsBefore: number;
+}
+
+/** The side of a gap a page fills it from: "below" the rows above it, or "above" the tail. */
+export type HistoryGapSide = "above" | "below";
+
+/**
+ * The side to fill the gap from while its row is in view, null while it is not. `reached` holds
+ * the side the reader is on, from where the gap was last out of view (above the view: the reader
+ * came up from the tail), and keeps it while the gap stays in view. Not out of view since the
+ * rows around a hit landed or a jump came to rest, the reader is on the side of the view's top:
+ * the hit, above the gap, even when a folded turn puts the gap high in the view. Guessing from
+ * the gap's height in the view sent a page in under a reader at the hit, and the landing, keeping
+ * their distance from the end, pushed the hit out of view.
+ */
+export function historyGapSide(
+  gap: { top: number; bottom: number },
+  view: { top: number; bottom: number },
+  reached: { current: HistoryGapSide | null },
+): HistoryGapSide | null {
+  if (gap.bottom < view.top || gap.top > view.bottom) {
+    reached.current = gap.bottom < view.top ? "above" : "below";
+    return null;
+  }
+  return reached.current ??= gap.top <= view.top ? "above" : "below";
+}
+
+/** The index of the tail's first message, -1 without a gap. */
+export function historyGapIndex(entryIds: readonly string[], gap: HistoryGap | null | undefined): number {
+  return gap ? entryIds.indexOf(gap.tailStart) : -1;
+}
+
 /** A stretch of the active branch: its messages, their entry ids, and what is above it. */
 export interface HistoryWindow {
   messages: readonly unknown[];
@@ -148,6 +194,7 @@ export interface HistoryWindow {
   oldestEntryId: string | null;
   hasMore: boolean;
   turnsBefore: number;
+  gap?: HistoryGap | null;
 }
 
 /**
@@ -161,6 +208,10 @@ export function fromLoadedStart<W extends HistoryWindow>(read: W, loaded: Pick<W
   const above = loaded.entryIds.indexOf(read.entryIds[0]);
   const extra = read.entryIds.indexOf(loaded.entryIds[0]);
   if (above < 0 && extra < 0) return read;
+  // A read that starts in the tail keeps the gap above it; one that reaches above the tail spans it.
+  const split = historyGapIndex(loaded.entryIds, loaded.gap);
+  const gap = split < 0 || above < split ? undefined
+    : above === split ? { ...loaded.gap!, before: read.oldestEntryId ?? loaded.gap!.before, turnsBefore: read.turnsBefore } : loaded.gap!;
   return {
     ...read,
     messages: [...loaded.messages.slice(0, Math.max(above, 0)), ...read.messages.slice(Math.max(extra, 0))],
@@ -168,6 +219,7 @@ export function fromLoadedStart<W extends HistoryWindow>(read: W, loaded: Pick<W
     oldestEntryId: loaded.oldestEntryId,
     hasMore: loaded.hasMore,
     turnsBefore: loaded.turnsBefore,
+    ...(gap ? { gap } : {}),
   };
 }
 

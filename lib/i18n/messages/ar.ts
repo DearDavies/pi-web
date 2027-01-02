@@ -846,6 +846,7 @@ export const arLocale: LocalePlugin = {
     "chat.openWrittenFile": "فتح {name}",
     "chat.copyWrittenFilePath": "نسخ مسار {name}",
     "chat.loadEarlier": "مرّر لأعلى لتحميل الرسائل الأقدم",
+    "chat.loadBetween": "مرّر لتحميل الرسائل التي بينهما",
     "chat.entryLabel": "تسمية: {label}",
     "chat.scrollToLatest": "الانتقال إلى الأحدث",
     "chat.extensionRequest": "طلب امتداد",

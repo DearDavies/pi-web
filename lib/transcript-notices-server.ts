@@ -552,7 +552,7 @@ const noticesBySession = new WeakMap<object, { key: readonly unknown[]; value: M
  */
 export function readSessionTranscriptNoticesOf(
   manager: { getEntryCount(): number; getLeafEntry(): unknown; getLeafId(): string | null; getHeader(): { cwd?: string } | null },
-  entries: readonly SessionEntry[],
+  entries: readonly SessionEntry[] | (() => readonly SessionEntry[]),
   models?: NoticeModelLookup,
   leafId: string | null = manager.getLeafId(),
 ): Map<string, TranscriptNotice[]> | undefined {
@@ -562,7 +562,10 @@ export function readSessionTranscriptNoticesOf(
     manager,
     noticesBySession,
     [cwd, leafId, models, ...NOTICE_SETTING_KEYS.map((key) => settings?.[key])],
-    () => readSessionTranscriptNotices({ entries, cwd, leafId, models }),
+    // A function: an open session's entries are copied only when shown notices are read again.
+    () => settings && NOTICE_SETTING_KEYS.some((key) => settings[key])
+      ? readSessionTranscriptNotices({ entries: typeof entries === "function" ? entries() : entries, cwd, leafId, models })
+      : undefined,
   );
 }
 

@@ -69,7 +69,10 @@ import { findChatScrollAnchor, type ChatScrollPosition } from "@/lib/chat-scroll
 import { claimDoneChime, DONE_CHIME_SAME_EVENT_MS } from "@/lib/done-chime";
 import {
   captureScrollAnchor,
+  captureScrollDistance,
   forgetRequestedCursor,
+  historyGapIndex,
+  historyGapSide,
   getPromptAnchorSpacerHeight,
   isScrollAtTail,
   loadOlderHistoryPage,
@@ -78,6 +81,8 @@ import {
   restoreScrollAnchor,
   transcriptEntryRow,
   transcriptScrollCandidates,
+  type HistoryGap,
+  type HistoryGapSide,
   type ScrollAnchor,
 } from "@/lib/chat-lazy-load";
 import { errorMessage } from "@/lib/errors";
@@ -273,15 +278,29 @@ function afterNextPaint(task: () => void): () => void {
 interface RowsAboveProps {
   /** The first message with a row. */
   from: number;
+  /** A gap in the history: a page landing in it moves the rows below. */
+  gap: HistoryGap | null;
+  /** The side of the gap the reader is on (historyGapSide() in lib/chat-lazy-load.ts). */
+  gapReached: RefObject<HistoryGapSide | null>;
   container: RefObject<HTMLDivElement | null>;
   rows: RefObject<HTMLElement | null>;
 }
 
-/** Keeps the reader's place as the rows above the chat's first paint, or an older page's, land. A class: only one can look at the page just before the commit. */
+/** Keeps the reader's place as the rows above the chat's first paint, an older page's, or a page into a gap, land. A class: only one can look at the page just before the commit. */
 class RowsAboveAnchor extends Component<RowsAboveProps> {
   getSnapshotBeforeUpdate(prev: RowsAboveProps): ScrollAnchor | null {
-    const { from, container, rows } = this.props;
-    return from < prev.from && container.current && rows.current ? captureScrollAnchor(container.current, rows.current) : null;
+    const { from, gap, gapReached, container, rows } = this.props;
+    if (!container.current || !rows.current) return null;
+    if (from < prev.from) return captureScrollAnchor(container.current, rows.current);
+    // A page into the gap moves only what is below it. A reader under the gap (it is above the
+    // view, or in it and reached from below) keeps their distance from the end; one above it
+    // reads on into the page.
+    const gapRow = prev.gap !== null && gap !== prev.gap ? rows.current.querySelector(":scope > [data-history-gap]") : null;
+    if (!gapRow) return null;
+    const { top } = gapRow.getBoundingClientRect();
+    const view = container.current.getBoundingClientRect();
+    const under = top < view.top || (gapReached.current === "above" && top < view.bottom);
+    return under ? { entryId: null, offset: 0, distance: captureScrollDistance(container.current.scrollHeight, container.current.scrollTop) } : null;
   }
 
   componentDidUpdate(_: RowsAboveProps, _state: unknown, anchor: ScrollAnchor | null) {
@@ -437,7 +456,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
 
   const {
     data: sessionData,
-    loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
+    loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, historyGap, streamingStore,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, canLinkMissingCwd, showReconnectNotice, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
@@ -458,7 +477,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     handleRecallQueue,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadSlashCommands, requestArgumentCompletions, loadAllModels,
-    loadContext, activeLeafId,
+    loadContext, loadGapPage, activeLeafId,
   } = useAgentSession({
     session, sessionRunning, newSessionCwd, newSessionDraftKey, projectKey, initialNewSessionChoices, onNewSessionChoicesChange, onAgentEnd: wrappedOnAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionSwitched, onMissingFolderLinked, onSideSession,
     modelsRefreshKey, chatInputRef, onSessionStatsPanelOpen, onOpenSettings, t,
@@ -476,7 +495,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   });
   const {
     scrollContainerRef, lastUserMsgRef, showScrollToBottom, promptAnchorActive,
-    scrollToBottom, scrollToLatest, scrollByPage, scrollToMessage, scrollUserMsgToTop,
+    scrollToBottom, scrollToLatest, scrollByPage, scrollToMessage, isJumping, scrollUserMsgToTop,
   } = transcriptScroll;
   useLayoutEffect(() => {
     transcriptScrollRef.current = transcriptScroll;
@@ -642,11 +661,17 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
       ? searchMessage.content.find((block) => block.type === "text")
       : searchMessage.content[pendingSearchScroll.blockIndex])
     : undefined;
-  const searchHistoryRef = useRef({ entryIds, historyCursor, hasEarlierMessages });
-  searchHistoryRef.current = { entryIds, historyCursor, hasEarlierMessages };
+  const searchHistoryRef = useRef({ entryIds, historyCursor, hasEarlierMessages, historyGap });
+  searchHistoryRef.current = { entryIds, historyCursor, hasEarlierMessages, historyGap };
   // The cursor of the older page asked for last, kept until the next cursor
   // renders (loadOlderHistoryPage() in lib/chat-lazy-load.ts).
   const requestedCursorRef = useRef<string | null>(null);
+  const loadingGapRef = useRef(false);
+  // The side of the gap the reader is on (historyGapSide()); forgotten as the rows around a new hit land.
+  const gapReachedRef = useRef<HistoryGapSide | null>(null);
+  // The oldest entry of the page a search hit or a saved place came with. While it is the oldest
+  // loaded, the rows above the ones before are that page, which the reader was taken into.
+  const [soughtPageStart, setSoughtPageStart] = useState<string>();
   const loadOlderPage = useCallback((sid: string, before: string, options?: { tail?: number; through?: string; signal?: AbortSignal }) => (
     loadOlderHistoryPage(requestedCursorRef, before, () => loadContext(sid, activeLeafId, before, options))
   ), [activeLeafId, loadContext]);
@@ -671,7 +696,6 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
       onScrollPositionChange(sessionId, {
         atBottom: false,
         ...anchor,
-        oldestEntryId: searchHistoryRef.current.historyCursor,
       });
     };
   }, [loading, onScrollPositionChange, scrollContainerRef, session?.id]);
@@ -694,30 +718,24 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
         return;
       }
 
+      const before = initialHistory.historyCursor;
       loadingOlderRef.current = true;
-      let before = initialHistory.historyCursor;
-      let hasMore = initialHistory.hasEarlierMessages;
       try {
-        while (hasMore && before && !controller.signal.aborted) {
-          const context = await loadOlderPage(sessionId, before, { signal: controller.signal });
-          if (controller.signal.aborted) return;
-          if (!context) {
-            scrollToBottom("instant");
-            setPendingScrollRestore(null);
-            return;
-          }
-          if (context.entryIds.includes(position.anchorEntryId)) {
-            setRestoreAnchorReady(true);
-            return;
-          }
-          if (context.oldestEntryId === position.oldestEntryId) break;
-          before = context.oldestEntryId;
-          hasMore = context.hasMore;
+        // One page through the reader's row, as for a search hit: around it when it is far up.
+        const context = before && (initialHistory.hasEarlierMessages || initialHistory.historyGap)
+          ? await loadOlderPage(sessionId, before, { through: position.anchorEntryId, signal: controller.signal })
+          : undefined;
+        if (controller.signal.aborted) return;
+        if (context) {
+          gapReachedRef.current = null;
+          setSoughtPageStart(context.entryIds[0]);
         }
-        if (!controller.signal.aborted) {
-          scrollToBottom("instant");
-          setPendingScrollRestore(null);
+        if (context?.entryIds.includes(position.anchorEntryId)) {
+          setRestoreAnchorReady(true);
+          return;
         }
+        scrollToBottom("instant");
+        setPendingScrollRestore(null);
       } finally {
         loadingOlderRef.current = false;
       }
@@ -759,14 +777,18 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     const locate = async () => {
       const history = searchHistoryRef.current;
       let found = history.entryIds.includes(searchTarget.entryId);
-      if (!found && history.hasEarlierMessages && history.historyCursor && !loadingOlderRef.current) {
+      if (!found && (history.hasEarlierMessages || history.historyGap) && history.historyCursor && !loadingOlderRef.current) {
         loadingOlderRef.current = true;
         holdsHistory = true;
         captureAnchor();
         try {
-          // One page down through the hit, however far up it is; none when it is on another branch.
+          // The rows around the hit (or one page down to it when it is near); none when it is on another branch.
           const context = await loadOlderPage(searchTarget.sessionId, history.historyCursor, { through: searchTarget.entryId, signal: controller.signal });
           found = Boolean(context?.entryIds.includes(searchTarget.entryId));
+          if (context) {
+            gapReachedRef.current = null;
+            setSoughtPageStart(context.entryIds[0]);
+          }
           // Nothing landed: no place to hold.
           if (!context) scrollAnchorRef.current = null;
         } finally {
@@ -826,6 +848,47 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [sentinel, historyCursor, hasEarlierMessages, sideHistory.collapsed, session, loadOlderPage, sessionIdRef, scrollContainerRef, captureAnchor]);
+
+  // The gap below the rows around a far search hit loads as the reader reaches it: from above, the
+  // page below those rows; scrolling up from the tail, the page above the tail (historyGapSide()).
+  // Renewed as each page lands, as the sentinel's observer is: a page can fold a turn and leave
+  // the gap in view, and it goes on filling from the same side. The side follows the scroll, as a
+  // jump over the gap gives the observer nothing to report, and a smooth jump loads nothing on
+  // its way past: a page landing then left it short of where it was going.
+  const [gapRow, setGapRow] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!gapRow || !container || !historyGap) return;
+    const look = () => historyGapSide(gapRow.getBoundingClientRect(), container.getBoundingClientRect(), gapReachedRef);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let jumped = false;
+    const fill = () => {
+      clearTimeout(timer);
+      if (isJumping()) {
+        jumped = true;
+        timer = setTimeout(fill, 50);
+        return;
+      }
+      // Where a jump came to rest is the side the reader asked for, not the one they left.
+      if (jumped) gapReachedRef.current = null;
+      jumped = false;
+      const side = look();
+      const sid = session?.id ?? sessionIdRef.current;
+      if (!side || loadingGapRef.current || !sid) return;
+      loadingGapRef.current = true;
+      void loadGapPage(sid, activeLeafId, side).finally(() => {
+        loadingGapRef.current = false;
+      });
+    };
+    const observer = new IntersectionObserver(fill, { root: container, threshold: 0 });
+    observer.observe(gapRow);
+    container.addEventListener("scroll", look, { passive: true });
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+      container.removeEventListener("scroll", look);
+    };
+  }, [gapRow, historyGap, session, sessionIdRef, scrollContainerRef, loadGapPage, activeLeafId, isJumping]);
 
   // A page landing (the cursor moves) puts the reader back where they were,
   // before paint: moving the scroll after the rows above them have been painted
@@ -922,7 +985,12 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   );
   // While a run goes, an extension message that opened it anchors its turn before the reply lands.
   const openTail = agentRunning || isStreaming;
-  const turnAnchors = useMemo(() => getTurnAnchors(displayMessages, { openTail }), [displayMessages, openTail]);
+  // The rows around a far search hit and the tail below them, each a stretch of its own.
+  const gapIndex = historyGapIndex(entryIds, historyGap);
+  const displayGapIndex = gapIndex - sideHistory.displayOffset;
+  const turnAnchors = useMemo(() => (displayGapIndex > 0
+    ? [...getTurnAnchors(displayMessages.slice(0, displayGapIndex)), ...getTurnAnchors(displayMessages.slice(displayGapIndex), { openTail })]
+    : getTurnAnchors(displayMessages, { openTail })), [displayMessages, displayGapIndex, openTail]);
   // A chat that opens at its end paints the last screens first and the rest right after: what is
   // above them took most of a session switch. Not one that opens elsewhere, at a saved place or a search hit.
   const [tailFirst, setTailFirst] = useState(!pendingScrollRestore && !searchTarget);
@@ -971,11 +1039,13 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   // its updates would keep starting the transition over.
   const { boundaryIndex } = sideHistory;
   const rows = useMemo(
-    () => ({ messages, entryIds, messageKeys, labels: messageLabels, toolResults: toolResultsMap, from: rowsFrom, turnAnchors: rowAnchors, boundaryIndex }),
-    [messages, entryIds, messageKeys, messageLabels, toolResultsMap, rowsFrom, rowAnchors, boundaryIndex],
+    () => ({ messages, entryIds, messageKeys, labels: messageLabels, toolResults: toolResultsMap, from: rowsFrom, turnAnchors: rowAnchors, boundaryIndex, gapIndex: displayGapIndex > 0 ? gapIndex : -1 }),
+    [messages, entryIds, messageKeys, messageLabels, toolResultsMap, rowsFrom, rowAnchors, boundaryIndex, displayGapIndex, gapIndex],
   );
   const settledRows = useDeferredValue(openTail ? null : rows);
-  const olderRowsLanding = settledRows && !tailFirst && !pendingScrollRestore && !searchTarget && boundaryIndex < 0
+  // The page a search hit or a saved place came with is no older page: taken back until the
+  // transition, it left the reader at the end.
+  const olderRowsLanding = settledRows && !tailFirst && !pendingScrollRestore && !searchTarget && boundaryIndex < 0 && entryIds[0] !== soughtPageStart
     ? messagesAddedAbove(settledRows, rows) : 0;
   const shownRows = olderRowsLanding > 0 && settledRows ? settledRows : rows;
   const inputHistory = useMemo(() => {
@@ -1017,6 +1087,13 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   const onRetry = sessionBusy || isCompacting || editEntryId ? undefined : handleRetry;
   const recovery = useMemo(() => ({ onCompact: handleCompact, isCompacting, compactError, onRetry }), [handleCompact, isCompacting, compactError, onRetry]);
   const visibleEarlierTurnCount = sideHistory.collapsed ? 0 : earlierTurnCount;
+  // The tail's turns are numbered from the branch's first too, past the turns in the gap.
+  const minimapGap = useMemo(() => {
+    if (!historyGap || displayGapIndex <= 0) return undefined;
+    let from = 0;
+    for (let index = 0; index < displayGapIndex; index++) if (turnAnchors[index]) from++;
+    return { from, turns: Math.max(0, historyGap.turnsBefore - visibleEarlierTurnCount - from) };
+  }, [historyGap, displayGapIndex, turnAnchors, visibleEarlierTurnCount]);
   const hasTurns = minimapHasRows(turnAnchors.filter(Boolean).length, visibleEarlierTurnCount);
   useEffect(() => {
     toolbarFeed.set({ hasTurns });
@@ -1361,9 +1438,10 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
                 recovery={recovery}
                 lastUserRowRef={lastUserMsgRef}
                 attachRows={attachTranscriptRows}
+                attachGap={setGapRow}
               />
             </ContextWindowContext.Provider>
-            <RowsAboveAnchor from={olderRowsLanding || rowsFrom} container={scrollContainerRef} rows={transcriptRowsRef} />
+            <RowsAboveAnchor from={olderRowsLanding || rowsFrom} gap={historyGap} gapReached={gapReachedRef} container={scrollContainerRef} rows={transcriptRowsRef} />
             <TurnScrollAnchor scroll={transcriptScroll} live={openTail} streaming={isStreaming && hasStreamingContent} />
             {isStreaming && hasStreamingContent && (
               <StreamingReply store={streamingStore} onCommit={updatePromptAnchor} toolResults={toolResultsMap} modelNames={modelNames} cwd={messageCwd} sessionId={rowsSessionId} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} />
@@ -1539,6 +1617,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               rowElements={rowElements}
               messageKeys={displayMessageKeys}
               turnsBefore={visibleEarlierTurnCount}
+              gap={minimapGap}
               turnAnchors={turnAnchors}
               messageLabels={displayMessageLabels}
             />
@@ -1557,6 +1636,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
           rowElements={rowElements}
               messageKeys={displayMessageKeys}
           turnsBefore={visibleEarlierTurnCount}
+          gap={minimapGap}
           turnAnchors={turnAnchors}
           messageLabels={displayMessageLabels}
         />

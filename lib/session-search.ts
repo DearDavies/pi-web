@@ -6,9 +6,9 @@ import { sliceText } from "./text-cut";
 import type { SessionInfo } from "./types";
 
 const MAX_RESULTS = 30;
-// Also what bounds a single line: a pasted image or a tool result with one is
-// megabytes of base64, which JSON.parse skims at about 0.4 ms per MiB.
-const MAX_FILE_BYTES = 64 * 1024 * 1024;
+// A pasted image or a tool result with one is megabytes of base64, which JSON.parse skims at
+// about 0.4 ms per MiB. A longer line is passed over unparsed: it is not held in memory whole.
+const MAX_LINE_BYTES = 64 * 1024 * 1024;
 // Only a cold cache comes near this: the first search after a start.
 const TIME_BUDGET_MS = 10_000;
 // The newest sessions are searched whether or not the cache can hold them. Past
@@ -53,10 +53,10 @@ interface SessionScan {
   unterminated?: SessionMessage;
   /** Whether the file holds the side-chat boundary: without it no title may match. */
   pastBoundary: boolean;
-  /** Read to the end of the file, or to MAX_FILE_BYTES. */
+  /** Read to the end of the file. */
   complete: boolean;
-  /** The file is larger than MAX_FILE_BYTES: its tail was never searched. */
-  capped: boolean;
+  /** Its oldest messages were let go to make room: they are not searched again. */
+  trimmed?: boolean;
 }
 
 interface FileStamp {
@@ -86,13 +86,27 @@ const TEXT_BLOCK = Buffer.from('"type":"text"');
 // asked to keep low. A scan runs newest first and, past ALWAYS_SEARCHED, stops at the
 // first session with no room here, so the newest sessions are the ones to keep.
 const CACHE_TEXT_CHARS = 32 * 1024 * 1024;
-const cache = { sessions: new Map<string, CachedSession>(), textChars: 0 };
+// A session keeps more than this only while the cache has room for it. Past it, its oldest text
+// goes before any other session's text, so a few very long sessions (one of 400 MB holds about
+// 5.5 M) can neither push the rest of the library out nor be read again on every keystroke.
+// About what the first 64 MB of such a session held, when that was all a search read of it.
+const SESSION_SHARE_CHARS = CACHE_TEXT_CHARS / 32;
+// `overShare`: the sessions holding more than their share, so making room need not visit them all.
+const cache = { sessions: new Map<string, CachedSession>(), textChars: 0, overShare: new Set<string>() };
 
 function dropCached(path: string) {
   const entry = cache.sessions.get(path);
   if (!entry) return;
   cache.sessions.delete(path);
+  cache.overShare.delete(path);
   cache.textChars -= entry.textChars;
+}
+
+function setCached(path: string, entry: CachedSession) {
+  dropCached(path);
+  cache.sessions.set(path, entry);
+  cache.textChars += entry.textChars;
+  if (entry.textChars > SESSION_SHARE_CHARS) cache.overShare.add(path);
 }
 
 /** Forget the sessions the current listing no longer shows. */
@@ -125,7 +139,7 @@ async function holdsSample(path: string, scan: SessionScan): Promise<boolean> {
 }
 
 function newScan(side: boolean): SessionScan {
-  return { offset: 0, sample: Buffer.alloc(0), messages: [], pastBoundary: !side, complete: false, capped: false };
+  return { offset: 0, sample: Buffer.alloc(0), messages: [], pastBoundary: !side, complete: false };
 }
 
 /**
@@ -144,8 +158,7 @@ async function resumeScan(path: string, stamp: FileStamp | undefined, side: bool
     if (stamp.mtimeMs === entry.stamp.mtimeMs && stamp.size === entry.stamp.size) return scan;
     if (stamp.size > entry.stamp.size && stamp.size >= scan.offset && scan.offset > 0
       && stamp.ino > 0 && await holdsSample(path, scan)) {
-      // Past the cap nothing is read, however much is appended.
-      return scan.capped ? scan : { ...scan, unterminated: undefined, complete: false };
+      return { ...scan, unterminated: undefined, complete: false };
     }
   }
   // Another search may have stored a newer read while this one compared the bytes.
@@ -155,39 +168,76 @@ async function resumeScan(path: string, stamp: FileStamp | undefined, side: bool
 
 /** What the messages cost to hold: their text, plus an allowance for each message and block, so a
  *  file of one-word messages cannot hide its overhead behind a small character count. */
-function textSize(messages: readonly SessionMessage[]): number {
-  return messages.reduce(
-    (total, message) => total + 64 + (message.entryId?.length ?? 0) + message.blocks.reduce((sum, block) => sum + 16 + block.text.length, 0),
-    0,
-  );
+function messageSize(message: SessionMessage): number {
+  return 64 + (message.entryId?.length ?? 0) + message.blocks.reduce((sum, block) => sum + 16 + block.text.length, 0);
 }
+
+function textSize(messages: readonly SessionMessage[]): number {
+  return messages.reduce((total, message) => total + messageSize(message), 0);
+}
+
+/** The scan without its oldest messages, freeing at least `chars` if it holds that much. */
+function dropOldest(scan: SessionScan, chars: number): { scan: SessionScan; freed: number } {
+  let freed = 0;
+  let count = 0;
+  while (count < scan.messages.length && freed < chars) freed += messageSize(scan.messages[count++]);
+  return { scan: { ...scan, messages: scan.messages.slice(count), trimmed: true }, freed };
+}
+
+const byAge = (left: { modified: string }, right: { modified: string }) =>
+  (left.modified < right.modified ? -1 : left.modified > right.modified ? 1 : 0);
 
 /** Returns false when newer sessions leave no room for this one: the cache is full. */
 function rememberScan(path: string, stamp: FileStamp, modified: string, side: boolean, scan: SessionScan): boolean {
-  const textChars = textSize(scan.messages) + (scan.unterminated ? textSize([scan.unterminated]) : 0);
-  // Never evict the rest for one session that would not fit on its own.
-  if (textChars > CACHE_TEXT_CHARS) return true;
+  let textChars = textSize(scan.messages) + (scan.unterminated ? textSize([scan.unterminated]) : 0);
   const existing = cache.sessions.get(path);
-  const projected = cache.textChars - (existing?.textChars ?? 0) + textChars;
-  if (projected > CACHE_TEXT_CHARS) {
-    // Only sessions older than this one may be dropped. `modified` is the UTC ISO
-    // string session-reader builds, so comparing strings orders it. A session read
-    // twice is not old because it was stored last, and once a library outgrows the
-    // bound, dropping a newer session makes the next keystroke read it again: the
-    // thrash the bound exists to prevent. If the older entries cannot free enough,
-    // store nothing else. Nothing is copied until some entry qualifies.
+  let needed = cache.textChars - (existing?.textChars ?? 0) + textChars - CACHE_TEXT_CHARS;
+  if (needed > 0) {
+    // First the text past each session's share, oldest session first, this one included; then
+    // sessions older than this one, whole. `modified` is the UTC ISO string session-reader
+    // builds, so comparing strings orders it. A session read twice is not old because it was
+    // stored last, and once a library outgrows the bound, dropping a newer session makes the
+    // next keystroke read it again: the thrash the bound exists to prevent. Trimmed text is
+    // not read again. If all that cannot free enough, store nothing else.
+    const over = [...cache.overShare].flatMap((key) => {
+      const entry = cache.sessions.get(key)!;
+      return key === path ? [] : [{ key, modified: entry.modified, chars: entry.textChars }];
+    });
+    if (textChars > SESSION_SHARE_CHARS) over.push({ key: path, modified, chars: textChars });
+    const trims: { key: string; chars: number }[] = [];
+    const left = new Map<string, number>();
+    for (const entry of over.sort(byAge)) {
+      if (needed <= 0) break;
+      const chars = Math.min(needed, entry.chars - SESSION_SHARE_CHARS);
+      trims.push({ key: entry.key, chars });
+      left.set(entry.key, entry.chars - chars);
+      needed -= chars;
+    }
+    // Nothing is copied until the trims fall short.
     const older: [string, CachedSession][] = [];
-    for (const entry of cache.sessions) if (entry[0] !== path && entry[1].modified < modified) older.push(entry);
-    older.sort((left, right) => (left[1].modified < right[1].modified ? -1 : left[1].modified > right[1].modified ? 1 : 0));
-    let needed = projected - CACHE_TEXT_CHARS;
+    if (needed > 0) for (const entry of cache.sessions) if (entry[0] !== path && entry[1].modified < modified) older.push(entry);
+    older.sort((l, r) => byAge(l[1], r[1]));
     let count = 0;
-    while (count < older.length && needed > 0) needed -= older[count++][1].textChars;
+    while (count < older.length && needed > 0) {
+      const [key, entry] = older[count++];
+      needed -= left.get(key) ?? entry.textChars;
+    }
     if (needed > 0) return false;
     for (let index = 0; index < count; index++) dropCached(older[index][0]);
+    for (const trim of trims) {
+      if (trim.key === path) {
+        const dropped = dropOldest(scan, trim.chars);
+        scan = dropped.scan;
+        textChars -= dropped.freed;
+        continue;
+      }
+      const entry = cache.sessions.get(trim.key);
+      if (!entry) continue;
+      const dropped = dropOldest(entry.scan, trim.chars);
+      setCached(trim.key, { ...entry, scan: dropped.scan, textChars: entry.textChars - dropped.freed });
+    }
   }
-  dropCached(path);
-  cache.sessions.set(path, { scan, stamp, modified, textChars, side });
-  cache.textChars += textChars;
+  setCached(path, { scan, stamp, modified, textChars, side });
   return true;
 }
 /** The text blocks of a message, with their index in the original content array. */
@@ -295,8 +345,14 @@ async function readOn(
   step: (message: SessionMessage) => boolean,
 ): Promise<{ scan: SessionScan; found: boolean; truncated: boolean }> {
   const scan: SessionScan = { ...from, messages: [...from.messages] };
-  const stream = createReadStream(path, { start: scan.offset, end: MAX_FILE_BYTES - 1, signal, highWaterMark: SESSION_READ_CHUNK_BYTES });
+  // No more text than the whole cache holds: past that, the oldest goes.
+  let textChars = textSize(scan.messages);
+  const stream = createReadStream(path, { start: scan.offset, signal, highWaterMark: SESSION_READ_CHUNK_BYTES });
   let pending: Buffer[] = [];
+  // The current line's bytes in earlier chunks. Past MAX_LINE_BYTES, `pending` keeps only the
+  // last piece, which still ends where the line does: enough for the resume sample.
+  let pendingBytes = 0;
+  let oversized = false;
   try {
     for await (const chunk of stream as AsyncIterable<Buffer>) {
       let start = 0;
@@ -304,10 +360,13 @@ async function readOn(
         if (signal.aborted || Date.now() >= deadline) return { scan, found: false, truncated: true };
         pending.push(chunk.subarray(start, newline + 1));
         const line = pending.length === 1 ? pending[0] : Buffer.concat(pending);
+        const lineBytes = pendingBytes + newline + 1 - start;
+        const message = oversized || lineBytes > MAX_LINE_BYTES ? null : lineMessage(line, scan);
+        scan.offset += lineBytes;
         pending = [];
+        pendingBytes = 0;
+        oversized = false;
         start = newline + 1;
-        const message = lineMessage(line, scan);
-        scan.offset += line.length;
         // A long line is the whole sample; copied out of its chunk once the read stops.
         scan.sample = line.length >= RESUME_SAMPLE_BYTES
           ? line.subarray(-RESUME_SAMPLE_BYTES)
@@ -315,8 +374,21 @@ async function readOn(
         if (!message) continue;
         scan.messages.push(message);
         if (step(message)) return { scan, found: true, truncated: false };
+        textChars += messageSize(message);
+        while (textChars > CACHE_TEXT_CHARS) {
+          textChars -= messageSize(scan.messages.shift()!);
+          scan.trimmed = true;
+        }
       }
-      if (start < chunk.length) pending.push(chunk.subarray(start));
+      if (start < chunk.length) {
+        const piece = chunk.subarray(start);
+        pendingBytes += piece.length;
+        if (pendingBytes > MAX_LINE_BYTES) {
+          oversized = true;
+          pending = [];
+        }
+        pending.push(piece);
+      }
     }
   } catch {
     // Missing/unreadable files and interrupted reads must not hide other results.
@@ -325,12 +397,11 @@ async function readOn(
     stream.destroy();
     scan.sample = Buffer.from(scan.sample);
   }
-  if (pending.length) {
+  if (pending.length && !oversized) {
     if (signal.aborted || Date.now() >= deadline) return { scan, found: false, truncated: true };
     scan.unterminated = lineMessage(Buffer.concat(pending), scan) ?? undefined;
   }
   scan.complete = true;
-  scan.capped = from.offset + stream.bytesRead >= MAX_FILE_BYTES;
   return { scan, found: scan.unterminated ? step(scan.unterminated) : false, truncated: false };
 }
 // Whitespace separates terms and every term must appear somewhere in the session; a
@@ -421,10 +492,9 @@ export async function searchSessionContents(
     }
     if (truncated) response.truncated = true;
     const { pastBoundary } = scan;
-    const tailUnread = scan.capped;
     const hit = found ? matcher.result() : undefined;
     if (hit) response.results.push(hit);
-    if (!found && tailUnread) response.truncated = true;
+    if (!found && scan.trimmed) response.truncated = true;
     // Preserve message navigation when both body and title match. The catalogue
     // already carries the displayed name (including session_info names), so a
     // title hit is a fallback only when the transcript has no match.

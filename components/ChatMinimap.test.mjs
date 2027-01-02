@@ -20,7 +20,7 @@ const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
   tsconfigPaths: true,
 });
-const { AssistantOutline, ChatMinimapTurnsList, countToolCalls, minimapHasRows } = await jiti.import("./ChatMinimap.tsx");
+const { AssistantOutline, ChatMinimapTurnsList, countToolCalls, minimapHasRows, turnNumber } = await jiti.import("./ChatMinimap.tsx");
 const { MarkdownBody } = await jiti.import("./MarkdownBody.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { loadHtmlParser, loadKatex } = await jiti.import("@/lib/markdown");
@@ -159,4 +159,11 @@ test("a turn's entry labels show under its prompt, on the desktop preview and th
     assert.ok(html.indexOf(">result<") < html.indexOf("second prompt"));
     assert.match(html, /class="label"[^>]*title="Label: start"/);
   }
+});
+
+test("the turns below a gap are numbered past the turns in it", () => {
+  // Five turns above the loaded ones, two loaded above the gap, twenty in it.
+  const gap = { from: 2, turns: 20 };
+  assert.deepEqual([0, 1, 2, 3].map((index) => turnNumber(index, 5, gap)), [6, 7, 28, 29]);
+  assert.deepEqual([0, 1, 2].map((index) => turnNumber(index, 5)), [6, 7, 8]);
 });

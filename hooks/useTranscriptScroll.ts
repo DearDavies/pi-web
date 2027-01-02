@@ -17,6 +17,8 @@ import {
 
 /** How much of the page before stays in view when a page key scrolls, in pixels. */
 const PAGE_SCROLL_OVERLAP = 60;
+/** A smooth jump is over once this long went without a scroll event (`scrollend` is missing in older Safari). */
+const JUMP_REST_MS = 200;
 
 export interface UseTranscriptScrollOptions {
   /** How many messages the transcript holds: a change scrolls (to the prompt, or the tail). */
@@ -48,6 +50,8 @@ export interface TranscriptScroll {
   scrollToMessage: (element: HTMLElement, viewportOffset?: number) => void;
   /** A jump the reader asked for (the minimap's): the live follow lets go of the tail as it starts. */
   jumpTo: (top: number, behavior: ScrollBehavior) => void;
+  /** Whether a smooth jump is on its way: what it passes is not what the reader came for. */
+  isJumping: () => boolean;
   scrollUserMsgToTop: () => void;
   /** A prompt was sent: scroll its message to the top once it renders, and hold it there. */
   anchorPrompt: () => void;
@@ -73,6 +77,8 @@ export function useTranscriptScroll({
   const previousScrollTopRef = useRef(0);
   /** Where a jump away from the tail started, until the view has left the tail. */
   const jumpStartRef = useRef<number | null>(null);
+  /** When the smooth jump on its way will count as over, put off by each scroll event. */
+  const jumpRestsAtRef = useRef(0);
   const liveFollowFrameRef = useRef<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -90,6 +96,7 @@ export function useTranscriptScroll({
     // into view: that propagates to every scrollable ancestor, and on mobile
     // the keyboard-shifted document layer visibly jumps the whole app while
     // streaming content follows the tail.
+    if (behavior === "smooth") jumpRestsAtRef.current = performance.now() + JUMP_REST_MS;
     container.scrollTo({ top: container.scrollHeight, behavior });
     previousScrollTopRef.current = container.scrollTop;
   }, []);
@@ -114,8 +121,11 @@ export function useTranscriptScroll({
     isNearBottomRef.current = isScrollAtTail(top, clientHeight, scrollHeight);
     jumpStartRef.current = isNearBottomRef.current ? null : scrollTop;
     previousScrollTopRef.current = scrollTop;
+    if (behavior === "smooth") jumpRestsAtRef.current = performance.now() + JUMP_REST_MS;
     container.scrollTo({ top: Math.max(0, top), behavior });
   }, [cancelLiveFollow]);
+
+  const isJumping = useCallback(() => performance.now() < jumpRestsAtRef.current, []);
 
   const scrollByPage = useCallback((direction: "up" | "down") => {
     const container = scrollContainerRef.current;
@@ -180,6 +190,8 @@ export function useTranscriptScroll({
 
   const handleScrollPositionChange = useCallback(() => {
     const container = scrollContainerRef.current;
+    const now = performance.now();
+    if (now < jumpRestsAtRef.current) jumpRestsAtRef.current = now + JUMP_REST_MS;
     if (container) {
       const { scrollTop, clientHeight, scrollHeight } = container;
       const isAgentRunning = agentRunningRef.current;
@@ -275,6 +287,7 @@ export function useTranscriptScroll({
     scrollByPage,
     scrollToMessage,
     jumpTo,
+    isJumping,
     scrollUserMsgToTop,
     anchorPrompt,
     followLiveOutput,

@@ -188,3 +188,20 @@ test("a read during a start leaves its manager once the CLI moved past it", asyn
   assert.equal(getStartingSessionManager(sessionId), undefined, "a registered start holds none");
   assert.ok(session);
 });
+
+test("starts that come together parse their files one per turn of the event loop", async (t) => {
+  const sessions = [await closedSession(t), await closedSession(t), await closedSession(t)];
+  const order = [];
+  const open = SessionManager.open;
+  t.mock.method(SessionManager, "open", function (...args) {
+    order.push("parse");
+    return open.apply(this, args);
+  });
+  const starts = sessions.map(({ sessionId, sessionFile }) => startRpcSession(sessionId, sessionFile, undefined, { toolNames: [] }));
+  const atOnce = [...order];
+  // What came meanwhile (a request, a timer) runs before the next parse: here an immediate.
+  setImmediate(() => order.push("other work"));
+  await Promise.all(starts);
+  assert.deepEqual(atOnce, ["parse"], "the first start parses at once");
+  assert.deepEqual(order, ["parse", "other work", "parse", "parse"], "what else waits runs between parses");
+});

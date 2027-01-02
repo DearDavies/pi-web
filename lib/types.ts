@@ -336,6 +336,11 @@ export interface SessionContext {
   hasMore: boolean;
   /** Turns on the branch before `oldestEntryId`, not loaded (the minimap numbers from it). */
   turnsBefore: number;
+  /**
+   * A page beside a gap in the loaded history (a far search hit, lib/session-reader.ts
+   * sliceAcrossGap()): the newest entry above the gap it leaves, null when it closed it.
+   */
+  gapAfter?: string | null;
   thinkingLevel: string;
   model: { provider: string; modelId: string } | null;
 }

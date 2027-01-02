@@ -63,25 +63,29 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     }
     if (targetCwd !== undefined) return await forkIntoCwd(id, sourcePath, targetCwd);
     // The title the sidebar shows for the source, which the copy's name
-    // starts with (null: the source has none, the copy stays unnamed). Read
-    // first: the copy below allows no await.
+    // starts with (null: the source has none, the copy stays unnamed).
     const sourceTitle = side ? null : await readForkSourceTitle(sourcePath);
 
-    // No await from here until the copy exists: pi appends finished entries
-    // synchronously in this process, so the leaf read here and the file read
-    // by forkSessionBranch() see the same entries. The leaf is the one
-    // GET /api/sessions/[id] shows: the open wrapper's, else the file's.
-    const wrapper = getRpcSession(id);
-    let liveLeafId = wrapper?.isAlive() ? wrapper.inner.sessionManager.getLeafId() : undefined;
-    if (wrapper && liveLeafId !== undefined && !wrapper.isRunning()) {
-      // Another pi process appended to the file of an idle wrapper: a page
-      // load (GET ?force=1) would drop the wrapper and show the file instead.
-      const diskLatest = readLatestSessionEntryId(wrapper.sessionFile);
-      if (diskLatest && !wrapper.inner.sessionManager.getEntry(diskLatest)) liveLeafId = undefined;
-    }
-    const fork = side ? createSideSession(sourcePath, liveLeafId, sideName) : forkSessionBranch(sourcePath, liveLeafId, sourceTitle);
+    // The leaf is the one GET /api/sessions/[id] shows: the open wrapper's,
+    // else the file's. The copy reads it in the same synchronous step that
+    // catches its view of the file up and lays the copy out: pi appends
+    // finished entries synchronously in this process, so the leaf and the
+    // file it copies from agree (lib/session-fork.ts).
+    const readLeaf = () => {
+      const wrapper = getRpcSession(id);
+      let liveLeafId = wrapper?.isAlive() ? wrapper.inner.sessionManager.getLeafId() : undefined;
+      if (wrapper && liveLeafId !== undefined && !wrapper.isRunning()) {
+        // Another pi process appended to the file of an idle wrapper: a page
+        // load (GET ?force=1) would drop the wrapper and show the file instead.
+        const diskLatest = readLatestSessionEntryId(wrapper.sessionFile);
+        if (diskLatest && !wrapper.inner.sessionManager.getEntry(diskLatest)) liveLeafId = undefined;
+      }
+      return liveLeafId;
+    };
+    const fork = side ? await createSideSession(sourcePath, readLeaf, sideName) : await forkSessionBranch(sourcePath, readLeaf, sourceTitle);
     cacheSessionPath(fork.sessionId, fork.path);
-    invalidateSessionListCache();
+    // The copy is a new file beside an unchanged source.
+    invalidateSessionListCache(fork.path);
 
     // Read after the name was written: the row carries it.
     const info = await readSessionInfo(fork.path);
@@ -116,7 +120,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 async function forkIntoCwd(id: string, sourcePath: string, cwd: string) {
   const fork = forkSessionIntoCwd(sourcePath, cwd);
   cacheSessionPath(fork.sessionId, fork.path);
-  invalidateSessionListCache();
+  invalidateSessionListCache(fork.path);
   // The copy's folder is a project the file routes may serve, as a new
   // session's is (POST /api/agent/new).
   allowFileRoot(cwd);

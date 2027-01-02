@@ -51,6 +51,11 @@ export function readSessionToolSelection(entries: readonly SessionEntry[]): stri
   return undefined;
 }
 
+/** Whether `entry` is one `readSessionToolSelection()` can answer from: a valid pin or a clear. */
+export function isSessionToolSelectionEntry(entry: SessionEntry): boolean {
+  return entry.type === "custom" && entry.customType === TOOL_SELECTION_TYPE && parseToolSelectionData(entry.data) !== undefined;
+}
+
 export function validateSessionToolSelection(tools: unknown): string[] {
   const parsed = parseToolSelectionData({ version: 1, tools });
   if (parsed === undefined || parsed === CLEARED) {

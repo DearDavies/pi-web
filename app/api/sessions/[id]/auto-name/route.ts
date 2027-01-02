@@ -35,7 +35,7 @@ export async function POST(
     }
 
     session.inner.setSessionName(result.title);
-    invalidateSessionListCache();
+    invalidateSessionListCache(session.sessionFile || undefined);
     return NextResponse.json({ title: result.title, usage: result.usage ?? null });
   } catch (error) {
     return NextResponse.json(

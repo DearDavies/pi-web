@@ -1,6 +1,7 @@
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { PiWebAgentEvent, ServerAgentEvent } from "./agent-events";
 import { getAgentDir, SessionManager, type AgentSessionEvent, type ModelRuntime, type SettingsManager } from "@earendil-works/pi-coding-agent";
+import { closeLazyBodies, settleLazyBodies } from "./session-lazy-bodies";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "crypto";
 import { existsSync, statSync } from "fs";
@@ -30,12 +31,14 @@ import {
 } from "./session-reader";
 import { expandSessionReferences, resolveSessionReferenceForSend } from "./session-reference";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
-import { memoBySessionState } from "./session-entry-fold";
+import { liveContextUsage } from "./live-context-usage";
+import { computeLiveSessionStats } from "./session-stats";
+import { memoAcrossAppends, type AppendMemo } from "./session-entry-fold";
 import { getProjectTrustStatus } from "./project-trust";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, ExtensionUiContextLike, NavigateTreeOptions, ToolInfo } from "./pi-types";
-import type { BlockingExtensionUiRequest, ExtensionUiRequest, ExtensionUiResponse, NestedToolCall, SessionMessageEntry } from "./types";
+import type { BlockingExtensionUiRequest, ExtensionUiRequest, ExtensionUiResponse, NestedToolCall, SessionEntry, SessionMessageEntry } from "./types";
 import { WebPluginHost } from "./web-plugins";
 import { readSubagentSessionResources, SUBAGENT_CONTROL_TOOL_NAMES } from "./subagents";
 import type { SubagentActiveTool } from "./subagent-progress";
@@ -417,7 +420,8 @@ interface ActiveToolEvents {
   update?: SdkEvent<"tool_execution_update">;
 }
 
-const contextUsageBySession = new WeakMap<object, { key: readonly unknown[]; value: ReturnType<AgentSessionLike["getContextUsage"]> }>();
+/** The newest `model_change` on each session's branch (`recordModelOnBranch()`). */
+const modelChangeOnBranch = new WeakMap<object, AppendMemo<SessionEntry, ReturnType<typeof getLatestModelChange>>>();
 
 export class AgentSessionWrapper {
   // A Set, not an array: an SSE stream unsubscribes from inside emit() when it
@@ -626,6 +630,11 @@ export class AgentSessionWrapper {
     return this.inner.sessionFile ?? "";
   }
 
+  /** The list rescans just this session's file; all of them while it has none. */
+  private invalidateListRow(): void {
+    invalidateSessionListCache(this.sessionFile || undefined);
+  }
+
   get cwd(): string {
     return this.inner.sessionManager.getCwd();
   }
@@ -735,7 +744,7 @@ export class AgentSessionWrapper {
     if (!diskLatestId || this.inner.sessionManager.getEntry(diskLatestId)) return false;
     if (this.isRunning()) return false;
     this.destroy();
-    invalidateSessionListCache();
+    this.invalidateListRow();
     return true;
   }
 
@@ -831,7 +840,7 @@ export class AgentSessionWrapper {
       if (event.type === "message_end" && event.message?.role === "assistant") this.lastRunReply = event.message;
       if (event.type === "agent_settled") this.lastRunAborted = event.aborted === true;
       if (event.type === "agent_end") {
-        invalidateSessionListCache();
+        this.invalidateListRow();
         // Every tool call of the run has finished; nothing is left to replay.
         this.activeToolEvents.clear();
         this.nestedToolCalls.clear();
@@ -841,12 +850,14 @@ export class AgentSessionWrapper {
       // A name from setSessionName(), an extension's included: a title generated
       // in the background lands after the run's agent_end, a command's with no
       // run at all, and the sidebar would keep the old one (#1237).
-      if (event.type === "session_info_changed") invalidateSessionListCache();
+      if (event.type === "session_info_changed") this.invalidateListRow();
       this.trackActiveToolEvent(event);
       if (IDLE_RESET_EVENT_TYPES.has(event.type)) this.resetIdleTimer();
       if (event.type === "compaction_end") {
         // Prompts parked while compaction ran go out now, FIFO, whatever its outcome (as the TUI).
         this.flushParkedPrompts();
+        // What the compaction summarized left the context: a long file keeps it on disk.
+        void settleLazyBodies(this.inner.sessionManager, () => this.inner.agent.state?.messages ?? []);
       }
       const liveEvent = event.type === "tool_execution_end"
         ? liveToolExecutionEvent(event, this.activeToolEvents.size > 0
@@ -1355,6 +1366,8 @@ export class AgentSessionWrapper {
   ): Promise<{ cancelled: boolean }> {
     const activeBefore = this.inner.getActiveToolNames();
     const result = await this.inner.navigateTree(targetId, options);
+    // The branch left goes to disk and the one reached comes back whole, for a long file.
+    if (!result.cancelled) void settleLazyBodies(this.inner.sessionManager, () => this.inner.agent.state?.messages ?? []);
     if (result.cancelled || this.chatOnly) return { cancelled: result.cancelled };
 
     const entries = this.inner.sessionManager.getEntries();
@@ -1384,7 +1397,14 @@ export class AgentSessionWrapper {
     const model = this.inner.model;
     if (!model) return;
     const manager = this.inner.sessionManager;
-    const recorded = getLatestModelChange(manager.getBranch());
+    // Each prompt asks; the branch is as long as the session, and its model change usually its first entry.
+    const recorded = memoAcrossAppends(
+      manager,
+      modelChangeOnBranch,
+      [],
+      () => getLatestModelChange(manager.getBranch()),
+      (latest, appended) => getLatestModelChange(appended) ?? latest,
+    );
     if (!recorded || (recorded.provider === model.provider && recorded.modelId === model.id)) return;
     manager.appendModelChange(model.provider, model.id);
   }
@@ -1395,7 +1415,7 @@ export class AgentSessionWrapper {
     const name = sideChatNameFrom(message);
     if (!name) return;
     this.inner.setSessionName(name);
-    invalidateSessionListCache();
+    this.invalidateListRow();
   }
 
   /** A copy of a side chat would be read as one, or show its parent's history as a new session. */
@@ -1771,7 +1791,7 @@ export class AgentSessionWrapper {
         if (sameId && thinkingLevel) this.inner.setThinkingLevel(thinkingLevel);
         void this.warnAnthropicExtraUsage();
         invalidateModelsCache();
-        invalidateSessionListCache();
+        this.invalidateListRow();
         return { id: model.id, provider: model.provider };
       }
 
@@ -1805,7 +1825,7 @@ export class AgentSessionWrapper {
         if (level === "xhigh" && (this.inner.model as { compat?: { thinkingFormat?: string } } | null)?.compat?.thinkingFormat === "deepseek" && this.inner.agent?.state) {
           this.inner.agent.state.thinkingLevel = "xhigh";
         }
-        invalidateSessionListCache();
+        this.invalidateListRow();
         return null;
       }
 
@@ -1817,7 +1837,7 @@ export class AgentSessionWrapper {
             (this.compactWithoutContinuation ?? this.inner.compact.bind(this.inner))(command.customInstructions as string | undefined)
           );
         } finally {
-          invalidateSessionListCache();
+          this.invalidateListRow();
         }
       }
 
@@ -1825,13 +1845,25 @@ export class AgentSessionWrapper {
         const name = (command.name as string | undefined)?.trim();
         if (!name) throw refusal("Session name cannot be empty", 400);
         this.inner.setSessionName(name);
-        invalidateSessionListCache();
+        this.invalidateListRow();
         return null;
       }
 
       case "get_session_stats": {
+        // pi's `getSessionStats()`, field for field, without its walk over every entry and its
+        // projection of the whole branch: the page asks after every model step.
+        const stats = computeLiveSessionStats(this.inner.sessionManager);
         return {
-          ...this.inner.getSessionStats(),
+          sessionFile: this.inner.sessionFile,
+          sessionId: this.inner.sessionId,
+          userMessages: stats.userMessages,
+          assistantMessages: stats.assistantMessages,
+          toolCalls: stats.toolCalls,
+          toolResults: stats.toolResults,
+          totalMessages: stats.totalMessages,
+          tokens: stats.tokens,
+          cost: stats.cost,
+          contextUsage: liveContextUsage(this.inner),
           sessionName: this.inner.sessionManager.getSessionName(),
         };
       }
@@ -2188,7 +2220,7 @@ export class AgentSessionWrapper {
         }
         rejectPreflight(error);
         finishPrompt();
-        invalidateSessionListCache();
+        this.invalidateListRow();
         // A preflight rejection is returned by the POST itself. Only an
         // unexpected failure after acceptance needs the asynchronous event.
         if (preflightAccepted) {
@@ -2215,16 +2247,8 @@ export class AgentSessionWrapper {
   /** `get_state`: the session's state for the page. */
   private async runGetState(): Promise<unknown> {
     const model = this.inner.model;
-    // pi projects and estimates the whole branch for it (4 ms at 20k entries, 19 ms at 60k), and
-    // this read runs on every poll and after every model step. It reads only the entries, the leaf
-    // and the model whose limits apply (pi's `_limitsModel()`: the routed one, else `model`).
-    const limitsModel = this.inner.routedModel?.model ?? model;
-    const contextUsage = memoBySessionState(
-      this.inner.sessionManager,
-      contextUsageBySession,
-      [limitsModel, limitsModel?.contextWindow],
-      () => this.inner.getContextUsage(),
-    );
+    // Every poll and every model step reads it: carried on over what the run appended.
+    const contextUsage = liveContextUsage(this.inner);
     return {
       sessionId: this.inner.sessionId,
       sessionFile: this.inner.sessionFile ?? "",
@@ -2326,7 +2350,7 @@ export class AgentSessionWrapper {
 
     const newSessionId = forkedManager.getSessionId();
     cacheSessionPath(newSessionId, newSessionFile);
-    invalidateSessionListCache();
+    invalidateSessionListCache(newSessionFile);
     return { newSessionId, newSessionFile };
   }
 
@@ -2352,7 +2376,7 @@ export class AgentSessionWrapper {
     // The manager that wrote the copy is on it now; opening the file again would parse all of it for the id.
     const newSessionId = sourceManager.getSessionId();
     cacheSessionPath(newSessionId, forkedPath);
-    invalidateSessionListCache();
+    invalidateSessionListCache(forkedPath);
     return { cancelled: false, newSessionId };
   }
 
@@ -2389,7 +2413,7 @@ export class AgentSessionWrapper {
       // As fork_branch: the manager that wrote the copy knows its id.
       const newSessionId = sourceManager.getSessionId();
       cacheSessionPath(newSessionId, clonedPath);
-      invalidateSessionListCache();
+      invalidateSessionListCache(clonedPath);
       await this.shutdownAfterSessionReplacement("clone");
       return { cancelled: false, newSessionId };
     });
@@ -2475,7 +2499,7 @@ export class AgentSessionWrapper {
       // A run that ended while the command went on reports its end now (isRunning() held it).
       this.notifyAgentRunCompleteIfIdle();
       this.resetIdleTimer();
-      invalidateSessionListCache();
+      this.invalidateListRow();
     }
   }
 
@@ -2522,6 +2546,7 @@ export class AgentSessionWrapper {
       try {
         this.inner.dispose();
       } finally {
+        void closeLazyBodies(this.inner.sessionManager);
         this.onDestroyCallback?.();
         // Here rather than in the registry's onDestroy callback, which a replacement swaps out.
         recordSessionClosed(this);
@@ -2684,7 +2709,7 @@ export class AgentSessionWrapper {
       if (!writeUnflushedSession(newManager, newSessionFile)) throw new Error("New session is missing a session header");
       const newSessionId = newManager.getSessionId();
       cacheSessionPath(newSessionId, newSessionFile);
-      invalidateSessionListCache();
+      invalidateSessionListCache(newSessionFile);
       return { newSessionId, newSessionFile };
     });
   }

@@ -846,6 +846,7 @@ export const koLocale: LocalePlugin = {
     "chat.openWrittenFile": "{name} 열기",
     "chat.copyWrittenFilePath": "{name} 경로 복사",
     "chat.loadEarlier": "위로 스크롤해 이전 메시지 불러오기",
+    "chat.loadBetween": "스크롤해 사이의 메시지 불러오기",
     "chat.entryLabel": "라벨: {label}",
     "chat.scrollToLatest": "맨 아래로 이동",
     "chat.extensionRequest": "익스텐션 입력 요청",

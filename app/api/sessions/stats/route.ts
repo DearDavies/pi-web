@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getRpcSession } from "@/lib/rpc-manager";
-import { getSessionSettings, peekSessionManager, resolveSessionPath, sessionFileFingerprint } from "@/lib/session-reader";
+import { getSessionSettings, peekSessionReader, resolveSessionPath, sessionFileFingerprint, type SessionReader } from "@/lib/session-reader";
 import { computeLiveSessionStats, computeSessionStats, MAX_SESSION_STATS_IDS, SESSION_STATS_BATCH_SIZE, type SessionUsageSummary } from "@/lib/session-stats";
 import { computeLiveSessionTotalActiveMs, computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { memoBySessionState } from "@/lib/session-entry-fold";
@@ -18,7 +18,7 @@ export const dynamic = "force-dynamic";
 // summary is kept while its fingerprint holds (one stat per poll), and a live
 // wrapper's is carried on over the entries appended since.
 
-type SessionManagerLike = ReturnType<typeof peekSessionManager>;
+type SessionManagerLike = SessionReader;
 
 const liveSummaries = new WeakMap<object, { key: readonly unknown[]; value: SessionUsageSummary }>();
 
@@ -42,7 +42,7 @@ function summarize(sm: SessionManagerLike): SessionUsageSummary {
   };
 }
 
-function readFileSummary(path: string): SessionUsageSummary | null {
+async function readFileSummary(path: string): Promise<SessionUsageSummary | null> {
   const key = sessionPathKey(path);
   // Taken before the read: a write in between leaves an older fingerprint, which costs one more read.
   const fingerprint = sessionFileFingerprint(path);
@@ -53,8 +53,9 @@ function readFileSummary(path: string): SessionUsageSummary | null {
     fileSummaries.set(key, cached);
     return cached.summary;
   }
-  // Not through openSessionManager(): a family of settled children would churn the shared cache.
-  const summary = summarize(peekSessionManager(path));
+  // A peek, not kept: a family of settled children would churn the shared cache. Slim
+  // entries are enough: usage, timing and settings are all they keep whole.
+  const summary = summarize(await peekSessionReader(path));
   fileSummaries.set(key, { fingerprint, summary });
   if (fileSummaries.size > MAX_FILE_SUMMARIES) fileSummaries.delete(fileSummaries.keys().next().value!);
   return summary;

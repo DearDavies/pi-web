@@ -10,17 +10,18 @@
 // across later appends until a change that does not grow the file, or replaces
 // it, forces a full read. Use content hashes if detecting those edits becomes
 // necessary.
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, unlinkSync } from "node:fs";
+import { open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join, normalize } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { writePrivateFileAtomicSync } from "./atomic-file";
 import { isRecord } from "./is-record";
 import { messageRoleBytes, SESSION_READ_CHUNK_BYTES } from "./session-line";
 import { userMessageLabel } from "./session-reference-block";
+import { applySplices, recordListChange, type Splice } from "./list-splices";
+import { readSessionRelation, storedRelation, type ScannedRelation } from "./session-relation";
 
 const CATALOG_FIRST_MESSAGE_MAX = 500;
 
@@ -84,6 +85,13 @@ interface IndexEntry {
 	fp: Fingerprint;
 	info: ScannedSessionInfo;
 	resume?: ResumePoint;
+	/**
+	 * The row's relation (readSessionRelation()), read for a row with a parent
+	 * and valid for the same fingerprint: a subagent's status is in its tail, so
+	 * it changes with the file. Absent while unknown: an index written before
+	 * relations were kept, or a read that failed.
+	 */
+	relation?: ScannedRelation;
 }
 
 type RawEntry = Record<string, unknown>;
@@ -102,8 +110,17 @@ const ASSISTANT_ROLE = Buffer.from('assistant"');
 
 declare global {
 	var __piWebScanIndex: Map<string, IndexEntry> | undefined;
-	var __piWebScanIndexLoaded: boolean | undefined;
+	var __piWebScanIndexLoad: Promise<void> | undefined;
 	var __piWebScanIndexSave: PendingIndexSave | undefined;
+	var __piWebScanIndexWrite: Promise<void> | undefined;
+	var __piWebSessionListing: Listing | undefined;
+	var __piWebPendingRelations: Map<string, { fp: Fingerprint; relation: ScannedRelation }> | undefined;
+	/** How many full listings have started: orders them, whatever order they land in. */
+	var __piWebFullListingSeq: number | undefined;
+	/** The summary scans in flight: full listings let them go first. */
+	var __piWebSummaryScans: Set<Promise<unknown>> | undefined;
+	/** Per full listing in flight, the paths relistings put in place since it started. */
+	var __piWebFullListingsInFlight: Set<Set<string>> | undefined;
 }
 
 /** A queued index write: where it goes and what, both fixed by the last scan that changed it. */
@@ -576,9 +593,61 @@ async function runPool<T>(items: T[], worker: (item: T) => Promise<void>) {
 	}
 }
 
+/** Let other requests run between slices of a long synchronous pass. */
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** How long one slice of the index load or write may run before it yields. */
+const SLICE_MS = 8;
+
 function getIndex(): Map<string, IndexEntry> {
 	if (!globalThis.__piWebScanIndex) globalThis.__piWebScanIndex = new Map();
 	return globalThis.__piWebScanIndex;
+}
+
+/**
+ * The relation of each row the index or a listing produced, by the row object:
+ * kept beside the row rather than on it, so a row stays the SDK's shape.
+ */
+const infoRelations = new WeakMap<ScannedSessionInfo, ScannedRelation>();
+
+/**
+ * A row's relation, or undefined when it has no parent or its relation could
+ * not be read (the list then shows it as a fork, as a failed read did before).
+ */
+export function scannedRelation(info: ScannedSessionInfo): ScannedRelation | undefined {
+	return infoRelations.get(info);
+}
+
+function setIndexEntry(filePath: string, entry: IndexEntry): void {
+	getIndex().set(filePath, entry);
+	if (entry.relation !== undefined) infoRelations.set(entry.info, entry.relation);
+}
+
+/**
+ * Relations read for a summary's header-only rows, by path and fingerprint, so
+ * the full listing after it does not read the same files again. Emptied by
+ * every full listing; at most one entry per session file.
+ */
+function pendingRelations() {
+	return (globalThis.__piWebPendingRelations ??= new Map());
+}
+
+async function readRelation(filePath: string, sessionId: string, fp: Fingerprint): Promise<ScannedRelation | undefined> {
+	const pending = pendingRelations().get(filePath);
+	if (pending && pending.fp.size === fp.size && pending.fp.mtimeMs === fp.mtimeMs) return pending.relation;
+	try {
+		return await readSessionRelation(filePath, sessionId);
+	} catch {
+		// Malformed or concurrently removed: read it again next time.
+		return undefined;
+	}
+}
+
+/** The entry with its relation, read when its row has a parent and it is not known yet. */
+async function relateEntry(filePath: string, entry: IndexEntry): Promise<IndexEntry> {
+	if (!entry.info.parentSessionPath || entry.relation !== undefined) return entry;
+	const relation = await readRelation(filePath, entry.info.id, entry.fp);
+	// A new row object too: whatever was built from the row without its relation is built again.
+	return relation === undefined ? entry : { ...entry, info: { ...entry.info }, relation };
 }
 
 function indexFilePath(agentDir = getAgentDir()): string {
@@ -607,69 +676,199 @@ function readResumePoint(value: unknown): ResumePoint | undefined {
 	};
 }
 
-function loadPersistedIndex(): void {
-	if (globalThis.__piWebScanIndexLoaded) return;
-	globalThis.__piWebScanIndexLoaded = true;
-	const path = indexFilePath();
-	if (!existsSync(path)) return;
+/** One persisted entry, or null when it is malformed (it is dropped, the file rescanned). */
+function readIndexEntry(pathKey: string, entry: unknown, version: number): IndexEntry | null {
+	if (!isRecord(entry) || !isRecord(entry.fp) || !isRecord(entry.info)) return null;
+	const { fp, info } = entry;
+	if (
+		typeof fp.size !== "number" || !Number.isSafeInteger(fp.size) || fp.size < 0 ||
+		typeof fp.mtimeMs !== "number" || !Number.isFinite(fp.mtimeMs) ||
+		info.path !== pathKey ||
+		typeof info.id !== "string" ||
+		typeof info.cwd !== "string" ||
+		typeof info.firstMessage !== "string" ||
+		(info.name !== undefined && typeof info.name !== "string") ||
+		(info.parentSessionPath !== undefined && typeof info.parentSessionPath !== "string") ||
+		typeof info.messageCount !== "number" || !Number.isSafeInteger(info.messageCount) || info.messageCount < 0 ||
+		typeof info.created !== "string" || typeof info.modified !== "string"
+	) return null;
+	const created = new Date(info.created);
+	const modified = new Date(info.modified);
+	if (!Number.isFinite(created.getTime()) || !Number.isFinite(modified.getTime())) return null;
+	const relation = info.parentSessionPath !== undefined ? storedRelation(entry.relation) : undefined;
+	return {
+		fp: { size: fp.size, mtimeMs: fp.mtimeMs },
+		info: {
+			path: pathKey,
+			id: info.id,
+			cwd: info.cwd,
+			name: info.name,
+			parentSessionPath: info.parentSessionPath,
+			// Upgrade v1 in memory without rereading transcripts. The next save writes v2.
+			firstMessage: version === 1 ? catalogFirstMessage(info.firstMessage) : info.firstMessage,
+			messageCount: info.messageCount,
+			created,
+			modified,
+		},
+		// Entries from before resume points get one full scan when they change.
+		resume: readResumePoint(entry.resume),
+		...(relation !== undefined ? { relation } : {}),
+	};
+}
+
+/**
+ * How persistIndex() lays the index out: still one JSON document, with each
+ * entry on a line of its own, so a load parses one line at a time and yields
+ * between slices. Parsing 16,000 entries (21 MB) at once blocked ~80 ms.
+ */
+const INDEX_HEAD = `{"version":${INDEX_FORMAT_VERSION},"entries":{\n`;
+const INDEX_TAIL = "\n}}";
+
+/**
+ * Fill the index from its file, once per process, without blocking: read
+ * asynchronously, then parsed a slice at a time. A file in another layout (an
+ * older pi-web's, one JSON line) is parsed whole, once; one that does not
+ * parse loads nothing, as before.
+ */
+function loadPersistedIndex(): Promise<void> {
+	return (globalThis.__piWebScanIndexLoad ??= (() => {
+		const path = indexFilePath();
+		void removeLeftoverWrites(path);
+		return readPersistedIndex(path).catch(() => {
+			// corrupt index => cold rebuild, never an error surfaced to callers
+			getIndex().clear();
+		});
+	})());
+}
+
+/** A temp file this much older than its write's length is no one's write in flight. */
+const LEFTOVER_WRITE_MS = 60_000;
+
+/**
+ * Remove the temp files of index writes a process did not finish: one killed
+ * in the middle (SIGKILL, a crash) never reaches the write's own cleanup or
+ * the exit hook, and the file, up to the index's size, stayed in the agent dir.
+ */
+async function removeLeftoverWrites(path: string): Promise<void> {
+	const prefix = `.${basename(path)}-`;
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isRecord(parsed) || (parsed.version !== 1 && parsed.version !== INDEX_FORMAT_VERSION) || !isRecord(parsed.entries)) return;
-		const index = getIndex();
-		for (const [pathKey, entry] of Object.entries(parsed.entries)) {
-			if (!isRecord(entry) || !isRecord(entry.fp) || !isRecord(entry.info)) continue;
-			const { fp, info } = entry;
-			if (
-				typeof fp.size !== "number" || !Number.isSafeInteger(fp.size) || fp.size < 0 ||
-				typeof fp.mtimeMs !== "number" || !Number.isFinite(fp.mtimeMs) ||
-				info.path !== pathKey ||
-				typeof info.id !== "string" ||
-				typeof info.cwd !== "string" ||
-				typeof info.firstMessage !== "string" ||
-				(info.name !== undefined && typeof info.name !== "string") ||
-				(info.parentSessionPath !== undefined && typeof info.parentSessionPath !== "string") ||
-				typeof info.messageCount !== "number" || !Number.isSafeInteger(info.messageCount) || info.messageCount < 0 ||
-				typeof info.created !== "string" || typeof info.modified !== "string"
-			) continue;
-			const created = new Date(info.created);
-			const modified = new Date(info.modified);
-			if (!Number.isFinite(created.getTime()) || !Number.isFinite(modified.getTime())) continue;
-			index.set(pathKey, {
-				fp: { size: fp.size, mtimeMs: fp.mtimeMs },
-				info: {
-					path: pathKey,
-					id: info.id,
-					cwd: info.cwd,
-					name: info.name,
-					parentSessionPath: info.parentSessionPath,
-					// Upgrade v1 in memory without rereading transcripts. The next save writes v2.
-					firstMessage: parsed.version === 1 ? catalogFirstMessage(info.firstMessage) : info.firstMessage,
-					messageCount: info.messageCount,
-					created,
-					modified,
-				},
-				// Entries from before resume points get one full scan when they change.
-				resume: readResumePoint(entry.resume),
-			});
+		for (const name of await readdir(dirname(path))) {
+			if (!name.startsWith(prefix) || !name.endsWith(".tmp")) continue;
+			const tempPath = join(dirname(path), name);
+			if (Date.now() - (await stat(tempPath)).mtimeMs > LEFTOVER_WRITE_MS) await unlink(tempPath);
 		}
 	} catch {
-		// corrupt index => cold rebuild, never an error surfaced to callers
+		// best-effort, as the write itself is
 	}
 }
 
-function persistIndex(): void {
+async function readPersistedIndex(path: string): Promise<void> {
+	let bytes: Buffer;
+	try {
+		bytes = await readFile(path);
+	} catch {
+		return;
+	}
+	const index = getIndex();
+	const lines = bytes.subarray(0, INDEX_HEAD.length).toString("utf8") === INDEX_HEAD
+		&& bytes.subarray(bytes.length - INDEX_TAIL.length).toString("utf8") === INDEX_TAIL;
+	if (!lines) {
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!isRecord(parsed) || (parsed.version !== 1 && parsed.version !== INDEX_FORMAT_VERSION) || !isRecord(parsed.entries)) return;
+		let sliceStart = performance.now();
+		for (const [pathKey, value] of Object.entries(parsed.entries)) {
+			const entry = readIndexEntry(pathKey, value, parsed.version);
+			if (entry) setIndexEntry(pathKey, entry);
+			if (performance.now() - sliceStart > SLICE_MS) {
+				await yieldToEventLoop();
+				sliceStart = performance.now();
+			}
+		}
+		return;
+	}
+	const end = bytes.length - INDEX_TAIL.length;
+	let sliceStart = performance.now();
+	for (let start = INDEX_HEAD.length; start < end;) {
+		let lineEnd = bytes.indexOf(0x0a, start);
+		if (lineEnd === -1 || lineEnd > end) lineEnd = end;
+		let line = bytes.subarray(start, lineEnd).toString("utf8");
+		start = lineEnd + 1;
+		if (line.endsWith(",")) line = line.slice(0, -1);
+		// One `"path":{…}` member: a line that is not one fails the whole file, as JSON.parse would.
+		const member: unknown = JSON.parse(`{${line}}`);
+		if (!isRecord(member)) continue;
+		for (const [pathKey, value] of Object.entries(member)) {
+			const entry = readIndexEntry(pathKey, value, INDEX_FORMAT_VERSION);
+			if (entry) setIndexEntry(pathKey, entry);
+			else index.delete(pathKey);
+		}
+		if (performance.now() - sliceStart > SLICE_MS) {
+			await yieldToEventLoop();
+			sliceStart = performance.now();
+		}
+	}
+}
+
+/** A write's pieces: each is encoded at once, in the event loop. */
+const WRITE_CHUNK = 256 * 1024;
+/** The write has no one waiting for it: shorter slices than a load's. */
+const WRITE_SLICE_MS = 4;
+
+/**
+ * Write the index through a temp file renamed into place, a slice at a time:
+ * serialising and writing 16,000 entries at once blocked the event loop
+ * ~120 ms every 5 s while sessions ran. Writes run one after another, so the
+ * newest always lands last.
+ */
+async function writeIndex(path: string, entries: Array<[string, IndexEntry]>): Promise<void> {
+	const tempPath = join(dirname(path), `.${basename(path)}-${randomUUID()}.tmp`);
+	let handle: FileHandle | undefined;
+	// The write spans many event-loop turns: an exit in between skips the finally below.
+	const removeOnExit = () => {
+		try {
+			unlinkSync(tempPath);
+		} catch {
+			// not created yet, or already renamed
+		}
+	};
+	process.once("exit", removeOnExit);
+	try {
+		handle = await open(tempPath, "wx", 0o600);
+		let chunk = INDEX_HEAD;
+		let sliceStart = performance.now();
+		for (let i = 0; i < entries.length; i++) {
+			const [pathKey, entry] = entries[i];
+			chunk += `${i > 0 ? ",\n" : ""}${JSON.stringify(pathKey)}:${JSON.stringify(entry)}`;
+			if (chunk.length >= WRITE_CHUNK || performance.now() - sliceStart > WRITE_SLICE_MS) {
+				await handle.write(chunk);
+				chunk = "";
+				sliceStart = performance.now();
+			}
+		}
+		await handle.write(chunk + INDEX_TAIL);
+		await handle.sync();
+		await handle.close();
+		handle = undefined;
+		await rename(tempPath, path);
+	} finally {
+		process.off("exit", removeOnExit);
+		await handle?.close().catch(() => undefined);
+		await unlink(tempPath).catch(() => undefined);
+	}
+}
+
+function persistIndex(): Promise<void> {
 	const pending = globalThis.__piWebScanIndexSave;
-	if (!pending) return;
+	const previous = globalThis.__piWebScanIndexWrite ?? Promise.resolve();
+	if (!pending) return previous;
 	clearTimeout(pending.timer);
 	globalThis.__piWebScanIndexSave = undefined;
-	try {
-		writePrivateFileAtomicSync(
-			pending.path,
-			JSON.stringify({ version: INDEX_FORMAT_VERSION, entries: Object.fromEntries(pending.entries) }),
-		);
-	} catch {
+	const write = previous
+		.then(() => writeIndex(pending.path, pending.entries))
 		// persistence is best-effort; the in-memory index remains authoritative
-	}
+		.catch(() => undefined);
+	globalThis.__piWebScanIndexWrite = write;
+	return write;
 }
 
 /**
@@ -677,18 +876,121 @@ function persistIndex(): void {
  * it holds now. Later scans of the same agent dir only replace what is written;
  * a scan of another one sends the pending write to its own dir first.
  */
-function queueIndexPersist(path: string): void {
+async function queueIndexPersist(path: string): Promise<void> {
 	const entries = [...getIndex()];
 	const pending = globalThis.__piWebScanIndexSave;
 	if (pending?.path === path) {
 		pending.entries = entries;
 		return;
 	}
-	persistIndex();
+	if (pending) await persistIndex();
 	const timer = setTimeout(persistIndex, INDEX_PERSIST_DELAY_MS);
 	// A pending write never holds a process open: a lost one means a rescan.
 	timer.unref?.();
 	globalThis.__piWebScanIndexSave = { path, entries, timer };
+}
+
+// ============================================================================
+// Listings: the rows of the last full listing, in order, so a listing where a
+// few files changed re-sorts nothing and a relisting of named files touches
+// only those.
+// ============================================================================
+
+interface ListedRow {
+	info: ScannedSessionInfo;
+	mtimeMs: number;
+}
+
+interface Listing {
+	agentDir: string;
+	/** When the last full listing (a stat of every file) started. */
+	at: number;
+	/** That full listing's place in start order (__piWebFullListingSeq). */
+	seq: number;
+	/** Sorted by compareRows(). */
+	rows: ListedRow[];
+	byPath: Map<string, ListedRow>;
+	infos: ScannedSessionInfo[];
+}
+
+/**
+ * How long a relisting of named files may build on the last full listing.
+ * Only a full listing sees what another process (the pi CLI) appended to a
+ * file nobody named, so such an append shows in the first listing built this
+ * long or longer after the last full one.
+ */
+export const FULL_LISTING_MS = 30_000;
+/** More changed rows than this are sorted again with the rest rather than put in place one by one. */
+const SPLICE_MAX = 256;
+
+// Preserve catalogue order for timestamp ties, independently of cache hits
+// and the order in which concurrent file reads complete. Since pi 0.86 the
+// SDK reads files newest-mtime first (then reverse filename) so resume can
+// show results progressively, and its stable sort keeps that order for
+// sessions with equal activity time.
+function compareRows(a: ListedRow, b: ListedRow): number {
+	return b.info.modified.getTime() - a.info.modified.getTime()
+		|| b.mtimeMs - a.mtimeMs
+		|| basename(b.info.path).localeCompare(basename(a.info.path));
+}
+
+/**
+ * `rows` with the rows of `replace`'s paths taken out (`before` gives each
+ * path's row in `rows`) and its rows (null for a file that left) put where the
+ * sort puts them, with the splices that did it. Null when one compares equal
+ * to a neighbour: only a full sort knows their order (the files' listing order).
+ */
+function spliceRows(
+	rows: readonly ListedRow[],
+	replace: ReadonlyMap<string, ListedRow | null>,
+	before: (filePath: string) => ListedRow | undefined,
+): { rows: ListedRow[]; splices: Splice<ListedRow>[] } | null {
+	const next = rows.slice();
+	const splices: Splice<ListedRow>[] = [];
+	for (const [filePath, row] of replace) {
+		const old = before(filePath);
+		if (old) {
+			const at = next.indexOf(old);
+			if (at === -1) return null;
+			next.splice(at, 1);
+			splices.push({ index: at, remove: 1, insert: [] });
+		}
+		if (!row) continue;
+		let low = 0;
+		let high = next.length;
+		while (low < high) {
+			const middle = (low + high) >>> 1;
+			if (compareRows(next[middle], row) < 0) low = middle + 1;
+			else high = middle;
+		}
+		if ((low > 0 && compareRows(next[low - 1], row) === 0) || (low < next.length && compareRows(row, next[low]) === 0)) return null;
+		next.splice(low, 0, row);
+		splices.push({ index: low, remove: 0, insert: [row] });
+	}
+	return { rows: next, splices };
+}
+
+/**
+ * The listing after `previous` with `spliced` applied, its rows array carrying
+ * the same splices for whoever kept the previous one (listChangeOf()).
+ */
+function splicedListing(
+	previous: Listing,
+	at: number,
+	spliced: { rows: ListedRow[]; splices: Splice<ListedRow>[] },
+	byPath: Map<string, ListedRow>,
+): Listing {
+	const { next: infos, splices } = applySplices(previous.infos, spliced.splices, (row) => row.info);
+	recordListChange(infos, previous.infos, splices);
+	return { agentDir: previous.agentDir, at, seq: previous.seq, rows: spliced.rows, byPath, infos };
+}
+
+function listingOf(agentDir: string, at: number, seq: number, rows: ListedRow[]): Listing {
+	return { agentDir, at, seq, rows, byPath: new Map(rows.map((row) => [row.info.path, row])), infos: rows.map((row) => row.info) };
+}
+
+function fullListingsInFlight(): Set<Set<string>> {
+	return (globalThis.__piWebFullListingsInFlight ??= new Set());
 }
 
 /**
@@ -700,8 +1002,42 @@ function queueIndexPersist(path: string): void {
 export async function listSessionsIncremental(
 	options: { deferDetails?: boolean } = {},
 ): Promise<ScannedSessionInfo[]> {
-	loadPersistedIndex();
-	const deferDetails = options.deferDetails ?? false;
+	await loadPersistedIndex();
+	if (options.deferDetails) {
+		const summary = scanAllSessionFiles(true);
+		const summaries = (globalThis.__piWebSummaryScans ??= new Set());
+		summaries.add(summary);
+		return summary.finally(() => summaries.delete(summary));
+	}
+	const seq = (globalThis.__piWebFullListingSeq = (globalThis.__piWebFullListingSeq ?? 0) + 1);
+	const relisted = new Set<string>();
+	fullListingsInFlight().add(relisted);
+	try {
+		return await scanAllSessionFiles(false, seq, relisted);
+	} finally {
+		fullListingsInFlight().delete(relisted);
+	}
+}
+
+/**
+ * A page opens on the summary, and its other first requests (the file panel,
+ * trust, models) start a full listing beside it. Both read through the same few
+ * file threads, and a first full listing reads every file whole: the sidebar
+ * then came when that one was done (16,000 sessions: 17 s). So a full listing
+ * starts no file while a summary runs; what the summary read of a file's
+ * relation it takes over.
+ */
+async function summariesFirst(): Promise<void> {
+	while (globalThis.__piWebSummaryScans?.size) await Promise.allSettled(globalThis.__piWebSummaryScans);
+}
+
+/**
+ * A full listing: every file stated, changed ones scanned. `seq` and `relisted`
+ * (both for a listing that is kept, not a summary's) order it against the
+ * other listings that land while it runs.
+ */
+async function scanAllSessionFiles(deferDetails: boolean, seq = 0, relisted = new Set<string>()): Promise<ScannedSessionInfo[]> {
+	const startedAt = Date.now();
 
 	const agentDir = getAgentDir();
 	const sessionsDir = join(agentDir, "sessions");
@@ -716,25 +1052,15 @@ export async function listSessionsIncremental(
 	}
 	for (const pathKey of stale) index.delete(pathKey);
 
-	const fingerprints = await Promise.all(
-		files.map(async (filePath) => {
-			try {
-				const s = await stat(filePath);
-				return {
-					filePath,
-					fp: { size: s.size, mtimeMs: s.mtimeMs } as Fingerprint,
-				};
-			} catch {
-				return { filePath, fp: null as Fingerprint | null };
-			}
-		}),
-	);
+	const fingerprints = await statFingerprints(files);
 
 	const deferred: Array<{ filePath: string; fp: Fingerprint; resultIndex: number }> = [];
 	const changed: Array<{ filePath: string; fp: Fingerprint; resultIndex: number; previous?: IndexEntry }> = [];
+	const unrelated: Array<{ filePath: string; entry: IndexEntry; resultIndex: number }> = [];
 	const results: (ScannedSessionInfo | null)[] = new Array(files.length).fill(null);
 	const mtimes: number[] = new Array(files.length).fill(Number.NEGATIVE_INFINITY);
-	for (const [resultIndex, { filePath, fp }] of fingerprints.entries()) {
+	for (const [resultIndex, filePath] of files.entries()) {
+		const fp = fingerprints[resultIndex];
 		if (!fp) {
 			index.delete(filePath);
 			continue;
@@ -747,6 +1073,7 @@ export async function listSessionsIncremental(
 			// can paint its real count and first message immediately. Blanking
 			// them would cost a request to get back what we are already holding.
 			results[resultIndex] = cached.info;
+			if (cached.info.parentSessionPath && cached.relation === undefined) unrelated.push({ filePath, entry: cached, resultIndex });
 			continue;
 		}
 		if (deferDetails) {
@@ -761,48 +1088,229 @@ export async function listSessionsIncremental(
 
 	await runPool(deferred, async ({ filePath, fp, resultIndex }) => {
 		const summary = await deferredSessionInfo(filePath, fp);
-		if (summary) results[resultIndex] = summary;
-		else index.delete(filePath);
+		if (!summary) {
+			index.delete(filePath);
+			return;
+		}
+		if (summary.parentSessionPath) {
+			const relation = await readRelation(filePath, summary.id, fp);
+			if (relation !== undefined) {
+				infoRelations.set(summary, relation);
+				pendingRelations().set(filePath, { fp, relation });
+			}
+		}
+		results[resultIndex] = summary;
 	});
 
 	await runPool(changed, async ({ filePath, fp, resultIndex, previous }) => {
+		await summariesFirst();
 		const scanned = await scanSessionFile(filePath, catalogFirstMessage, previous);
 		if (scanned) {
-			index.set(filePath, { fp, ...scanned });
-			results[resultIndex] = scanned.info;
+			const entry = await relateEntry(filePath, { fp, ...scanned });
+			setIndexEntry(filePath, entry);
+			results[resultIndex] = entry.info;
 		} else {
 			index.delete(filePath);
 		}
 	});
 
-	if (changed.length > 0 || stale.length > 0) queueIndexPersist(indexFilePath(agentDir));
+	// Rows an index from before relations were kept holds, or whose read failed.
+	let related = 0;
+	await runPool(unrelated, async ({ filePath, entry, resultIndex }) => {
+		const withRelation = await relateEntry(filePath, entry);
+		if (withRelation === entry || index.get(filePath) !== entry) return;
+		setIndexEntry(filePath, withRelation);
+		results[resultIndex] = withRelation.info;
+		related++;
+	});
 
-	// Preserve catalogue order for timestamp ties, independently of cache hits
-	// and the order in which concurrent file reads complete. Since pi 0.86 the
-	// SDK reads files newest-mtime first (then reverse filename) so resume can
-	// show results progressively, and its stable sort keeps that order for
-	// sessions with equal activity time.
-	return results
-		.flatMap((info, resultIndex) => (info ? [{ info, mtimeMs: mtimes[resultIndex] }] : []))
-		.sort((a, b) =>
-			b.info.modified.getTime() - a.info.modified.getTime()
-			|| b.mtimeMs - a.mtimeMs
-			|| basename(b.info.path).localeCompare(basename(a.info.path)),
-		)
-		.map(({ info }) => info);
+	if (changed.length > 0 || stale.length > 0 || related > 0) await queueIndexPersist(indexFilePath(agentDir));
+
+	let listed = results.flatMap((info, resultIndex) => (info ? [{ info, mtimeMs: mtimes[resultIndex] }] : []));
+	if (deferDetails) return listed.sort(compareRows).map(({ info }) => info);
+
+	// A relisting that landed while this ran may have seen a named file after
+	// this listing's stat did: taken as this listing saw it, a new fork left the
+	// list and a finished run's row went back, until the next full listing. Those
+	// files are stated again now, until none came in meanwhile; nothing after
+	// the last await lets another land before this one is put in place.
+	if (relisted.size > 0) {
+		const rows = new Map(listed.map((row) => [row.info.path, row]));
+		while (relisted.size > 0) {
+			const paths = [...relisted];
+			relisted.clear();
+			let indexChanged = false;
+			await runPool(paths, async (filePath) => {
+				const fresh = await freshRow(filePath);
+				indexChanged ||= fresh.indexChanged;
+				if (fresh.row) rows.set(filePath, fresh.row);
+				else rows.delete(filePath);
+			});
+			if (indexChanged) await queueIndexPersist(indexFilePath(agentDir));
+		}
+		listed = [...rows.values()];
+	}
+
+	// A full listing reads every relation it needs itself.
+	pendingRelations().clear();
+	const previous = globalThis.__piWebSessionListing;
+	// One that started after this one and landed first saw every file later:
+	// it stays, with whatever relistings put on top of it.
+	if (previous?.agentDir === agentDir && previous.seq > seq) return previous.infos;
+	let listing: Listing | undefined;
+	if (previous?.agentDir === agentDir) {
+		const replace = new Map<string, ListedRow | null>();
+		const now = new Set<string>();
+		for (const row of listed) {
+			now.add(row.info.path);
+			const before = previous.byPath.get(row.info.path);
+			if (before?.info !== row.info || before.mtimeMs !== row.mtimeMs) replace.set(row.info.path, row);
+		}
+		for (const row of previous.rows) {
+			if (!now.has(row.info.path)) replace.set(row.info.path, null);
+		}
+		if (replace.size === 0) listing = { ...previous, at: startedAt, seq };
+		else {
+			const spliced = replace.size <= SPLICE_MAX ? spliceRows(previous.rows, replace, (filePath) => previous.byPath.get(filePath)) : null;
+			if (spliced) listing = { ...splicedListing(previous, startedAt, spliced, new Map(spliced.rows.map((row) => [row.info.path, row]))), seq };
+		}
+	}
+	listing ??= listingOf(agentDir, startedAt, seq, listed.sort(compareRows));
+	globalThis.__piWebSessionListing = listing;
+	return listing.infos;
+}
+
+/**
+ * How many stats a listing has in flight. All 16,000 at once came back in
+ * batches whose callbacks blocked the event loop 50-80 ms at a time.
+ */
+const STAT_BATCH = 256;
+
+async function statFingerprints(files: readonly string[]): Promise<Array<Fingerprint | null>> {
+	const fingerprints = new Array<Fingerprint | null>(files.length).fill(null);
+	for (let start = 0; start < files.length; start += STAT_BATCH) {
+		await Promise.all(files.slice(start, start + STAT_BATCH).map(async (filePath, offset) => {
+			try {
+				const s = await stat(filePath);
+				fingerprints[start + offset] = { size: s.size, mtimeMs: s.mtimeMs };
+			} catch {
+				// gone since the directory was read
+			}
+		}));
+	}
+	return fingerprints;
+}
+
+/** Whether `filePath` is where enumerateSessionFiles() lists a session: `sessions/<dir>/<name>.jsonl`. */
+function isListedSessionPath(filePath: string, sessionsDir: string): boolean {
+	return filePath.endsWith(".jsonl") && normalize(filePath) === filePath && dirname(dirname(filePath)) === sessionsDir;
+}
+
+/**
+ * The last full listing with just `paths` stated and scanned again: what an
+ * invalidation that names the files it changed needs, without a stat of every
+ * other file. Null when only a full listing can answer: none yet, another
+ * agent dir, one older than FULL_LISTING_MS, a path outside the sessions
+ * folder, a row that ties with another, or a full listing that landed meanwhile.
+ * `alsoCheck` are files that may have changed with nobody naming them; one
+ * outside the sessions folder is passed over, as a full listing would.
+ */
+export async function relistSessionFiles(named: ReadonlySet<string>, alsoCheck: Iterable<string> = []): Promise<ScannedSessionInfo[] | null> {
+	const listing = globalThis.__piWebSessionListing;
+	const agentDir = getAgentDir();
+	if (!listing || listing.agentDir !== agentDir || Date.now() - listing.at >= FULL_LISTING_MS) return null;
+	const sessionsDir = join(agentDir, "sessions");
+	for (const filePath of named) if (!isListedSessionPath(filePath, sessionsDir)) return null;
+	const paths = new Set(named);
+	for (const filePath of alsoCheck) if (isListedSessionPath(filePath, sessionsDir)) paths.add(filePath);
+
+	const replace = new Map<string, ListedRow | null>();
+	let indexChanged = false;
+	await runPool([...paths], async (filePath) => {
+		const fresh = await freshRow(filePath);
+		indexChanged ||= fresh.indexChanged;
+		const before = listing.byPath.get(filePath);
+		if (before?.info === fresh.row?.info && before?.mtimeMs === fresh.row?.mtimeMs) return;
+		replace.set(filePath, fresh.row);
+	});
+	if (indexChanged) await queueIndexPersist(indexFilePath(agentDir));
+	// A full listing that landed meanwhile knows more than this one.
+	if (globalThis.__piWebSessionListing !== listing) return null;
+	// Full listings still running read these files earlier, maybe before this change.
+	for (const inFlight of fullListingsInFlight()) for (const filePath of paths) inFlight.add(filePath);
+	if (replace.size === 0) return listing.infos;
+	const spliced = spliceRows(listing.rows, replace, (filePath) => listing.byPath.get(filePath));
+	if (!spliced) return null;
+	// The path map is the listing's own and only the newest listing is ever read: updated in place.
+	for (const [filePath, row] of replace) {
+		if (row) listing.byPath.set(filePath, row);
+		else listing.byPath.delete(filePath);
+	}
+	const next = splicedListing(listing, listing.at, spliced, listing.byPath);
+	globalThis.__piWebSessionListing = next;
+	return next.infos;
+}
+
+/**
+ * `filePath`'s row as the file is now (null when it is gone or unreadable),
+ * scanned only if its fingerprint changed, with the index and the filename
+ * baseline brought up to date.
+ */
+async function freshRow(filePath: string): Promise<{ row: ListedRow | null; indexChanged: boolean }> {
+	const index = getIndex();
+	let indexChanged = false;
+	let fp: Fingerprint | null = null;
+	try {
+		const s = await stat(filePath);
+		fp = { size: s.size, mtimeMs: s.mtimeMs };
+	} catch {
+		// gone
+	}
+	let entry: IndexEntry | undefined;
+	if (fp) {
+		const cached = index.get(filePath);
+		if (hasMatchingFingerprint(cached, fp)) {
+			entry = await relateEntry(filePath, cached);
+			if (entry !== cached) {
+				setIndexEntry(filePath, entry);
+				indexChanged = true;
+			}
+		} else {
+			const scanned = await scanSessionFile(filePath, catalogFirstMessage, hasGrown(cached, fp) ? cached : undefined);
+			if (scanned) entry = await relateEntry(filePath, { fp, ...scanned });
+			if (entry) setIndexEntry(filePath, entry);
+			else index.delete(filePath);
+			indexChanged = true;
+		}
+	} else if (index.delete(filePath)) indexChanged = true;
+	// A listing records what it saw, as a full one does: a new baseline, so a
+	// filename check that read the folder before this drops its result.
+	const membership = globalThis.__piSessionMembership;
+	if (membership && membership.files.has(filePath) !== (fp !== null)) {
+		const files = new Set(membership.files);
+		if (fp) files.add(filePath);
+		else files.delete(filePath);
+		globalThis.__piSessionMembership = { files };
+	}
+	return { row: entry && fp ? { info: entry.info, mtimeMs: fp.mtimeMs } : null, indexChanged };
 }
 
 /** Test seam: write a pending index save now instead of after its delay. */
-export function flushSessionScanIndexForTests(): void {
-	persistIndex();
+export function flushSessionScanIndexForTests(): Promise<void> {
+	return persistIndex();
 }
 
 /** Test seam: drop all in-memory index state and any pending index save. */
 export function resetSessionScanIndexForTests(): void {
 	clearTimeout(globalThis.__piWebScanIndexSave?.timer);
 	globalThis.__piWebScanIndex = undefined;
-	globalThis.__piWebScanIndexLoaded = undefined;
+	globalThis.__piWebScanIndexLoad = undefined;
 	globalThis.__piWebScanIndexSave = undefined;
+	globalThis.__piWebScanIndexWrite = undefined;
+	globalThis.__piWebSessionListing = undefined;
+	globalThis.__piWebPendingRelations = undefined;
+	globalThis.__piWebFullListingSeq = undefined;
+	globalThis.__piWebFullListingsInFlight = undefined;
 	globalThis.__piSessionMembership = undefined;
 	globalThis.__piSessionMembershipCheck = undefined;
 }

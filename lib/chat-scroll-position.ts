@@ -4,7 +4,6 @@ export type ChatScrollPosition =
       atBottom: false;
       anchorEntryId: string;
       anchorOffset: number;
-      oldestEntryId: string | null;
     };
 
 export interface ChatScrollAnchorCandidate {

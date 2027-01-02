@@ -11,6 +11,7 @@
 //   active leaf, pagination cursor, summary tree, and display stats. Never
 //   streaming state, queued messages, run state, or SSE objects.
 
+import type { HistoryGap } from "./chat-lazy-load";
 import type { AgentMessage, SessionInfo } from "./types";
 
 export interface SessionViewSnapshot {
@@ -27,6 +28,8 @@ export interface SessionViewSnapshot {
 	hasMore: boolean;
 	/** Turns before `oldestEntryId` (the server's `turnsBefore`). */
 	turnsBefore: number;
+	/** The gap below the rows around a far search hit, if any (lib/chat-lazy-load.ts). */
+	gap?: HistoryGap | null;
 	/** Summary-format branch tree (no bodies) when the server sent one. */
 	summaryTree?: unknown;
 	/** pi's entry labels, by the id of the entry each marks, when the session has any. */

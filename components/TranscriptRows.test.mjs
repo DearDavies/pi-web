@@ -272,3 +272,43 @@ test("a reply is handed its own results only, the same Map while they are the sa
   assert.equal(ownToolResults(first, new Map([["t1", partial]])).get("t1"), partial);
   assert.equal(ownToolResults(user("hi"), new Map([["t1", r1]])), undefined);
 });
+
+test("a gap's line sits between the two stretches, and the turn it cuts stays folded until its answer loads", () => {
+  const messages = [user("go"), call("t1"), result("t1"), call("t2"), user("later"), reply("done")];
+  const html = (gapIndex) => renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TranscriptRows, {
+    ...propsFor({ messages, entryIds: ["q1", "c1", "r1", "c2", "q2", "a2"] }), gapIndex, attachGap: noop,
+  })));
+  const cut = html(4);
+  assert.equal(cut.match(/data-history-gap/g)?.length, 1);
+  assert.ok(cut.indexOf("data-history-gap") < cut.indexOf('id="q2"'), "above the tail's first prompt");
+  assert.match(cut.match(/data-process-header.*?<\/button>/s)[0], /aria-expanded="false"/);
+  // One stretch: the same steps, with nothing after them, are a turn still open.
+  assert.match(html(-1).match(/data-process-header.*?<\/button>/s)[0], /aria-expanded="true"/);
+  assert.doesNotMatch(html(-1), /data-history-gap/);
+});
+
+test("a turn the gap cuts shows no step of it as its answer: every loaded step stays in the fold", () => {
+  const messages = [user("go"), call("t1"), result("t1"), reply("checking the next file"), call("t2"), result("t2"), user("later"), reply("done")];
+  const html = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(TranscriptRows, {
+    ...propsFor({ messages, entryIds: ["q1", "c1", "r1", "m1", "c2", "r2", "q2", "a2"] }), gapIndex: 6, attachGap: noop,
+  })));
+  assert.equal(html.match(/data-process-header/g)?.length, 1);
+  assert.match(html.match(/data-process-header.*?<\/button>/s)[0], /aria-expanded="false"/);
+  // The step in the middle is no answer, and nothing of the turn is left outside the fold.
+  assert.doesNotMatch(html, /checking the next file/);
+  assert.match(html.match(/aria-label="[^"]*"/g).find((label) => label.includes("3")) ?? "", /3 messages · 2 tool calls/);
+});
+
+test("a cut turn a hit opened stays open as its answer lands", async (t) => {
+  const steps = [["q", user("go")], ["c", call("t")], ["r", result("t")], ["m", reply("checking the next file")]];
+  const tail = [["q2", user("later")], ["a2", reply("later done")]];
+  const chat = await mount(t, { ...turnsOf(...steps, ...tail), gapIndex: 4, attachGap: noop });
+  assert.deepEqual(openGroups(chat), [false]);
+  const { context } = chat.props;
+  await chat.update({ context: { ...context, searchEntryId: "m" } });
+  await chat.update({ context });
+  assert.deepEqual(openGroups(chat), [true]);
+  const landed = turnsOf(...steps, ["c2", call("t2")], ["r2", result("t2")], ["a", reply("done")], ["q1", user("next")], ...tail);
+  await chat.update({ ...landed, messageKeys: landed.entryIds, gapIndex: 8 });
+  assert.equal(openGroups(chat)[0], true);
+});

@@ -846,6 +846,7 @@ export const jaLocale: LocalePlugin = {
     "chat.openWrittenFile": "{name} を開く",
     "chat.copyWrittenFilePath": "{name} のパスをコピー",
     "chat.loadEarlier": "上にスクロールすると以前のメッセージを読み込みます",
+    "chat.loadBetween": "スクロールすると間のメッセージを読み込みます",
     "chat.entryLabel": "ラベル：{label}",
     "chat.scrollToLatest": "最新へスクロール",
     "chat.extensionRequest": "拡張機能からのリクエスト",

@@ -325,7 +325,7 @@ test("live detail and state routes work without a persisted JSONL file", async (
   });
 });
 
-test("context route pages down through a search hit on the branch, and answers none for one on another", async (t) => {
+test("context route pages down through a near search hit, brings a far one's window and its gap, and answers none for one on another", async (t) => {
   const previousRegistry = globalThis.__piSessions;
   const id = "live-route-through-test";
   const timestamp = "2026-12-23T01:02:03.000Z";
@@ -368,10 +368,19 @@ test("context route pages down through a search hit on the branch, and answers n
     return (await response.json()).context;
   };
 
-  const page = await read("before=e1150&through=e4");
-  assert.ok(page.entryIds.includes("e4"));
-  assert.equal(page.entryIds.at(-1), "e1149");
-  assert.equal(page.messages.length, page.entryIds.length);
+  // Near the loaded rows: one page down to them.
+  const near = await read("before=e1150&through=e1100");
+  assert.ok(near.entryIds.includes("e1100"));
+  assert.equal(near.entryIds.at(-1), "e1149");
+  assert.equal(near.gapAfter, undefined);
+  // Far up: the rows around the hit, and the gap below them fills page by page.
+  const far = await read("before=e1150&through=e4");
+  assert.deepEqual([far.entryIds[0], far.entryIds.at(-1), far.gapAfter], ["e0", "e54", "e54"]);
+  assert.equal(far.messages.length, far.entryIds.length);
+  const below = await read("before=e1150&gapAfter=e54&down=1");
+  assert.deepEqual([below.entryIds[0], below.entryIds.at(-1), below.gapAfter], ["e55", "e104", "e104"]);
+  const above = await read("before=e1150&gapAfter=e1099");
+  assert.deepEqual([above.entryIds[0], above.entryIds.at(-1), above.gapAfter], ["e1100", "e1149", null]);
   assert.equal(await read("before=e1150&through=elsewhere"), null);
 });
 

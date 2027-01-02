@@ -28,6 +28,7 @@ import {
   resolveSessionPath,
 } from "./session-reader";
 import { sessionPathKey } from "./session-path";
+import { invalidateSessionView } from "./session-view";
 import { forgetSessionUiState } from "./session-ui-state";
 import { SUBAGENT_META_TYPE } from "./subagents";
 import { errorMessage } from "./errors";
@@ -266,6 +267,7 @@ export async function deleteSessions(
     rememberDeleted(deletedId);
     invalidateSessionPathCache(deletedId);
     invalidateSessionManagerCache(deletedPath);
+    invalidateSessionView(deletedPath);
   }
   // Drop their pins and archive times; best effort, the files are already gone.
   try {

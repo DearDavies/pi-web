@@ -31,6 +31,8 @@ interface Props {
   rowElements: ReadonlyMap<string, HTMLDivElement>;
   /** Turns of the branch the server has not sent yet: numbers continue from it (#791). */
   turnsBefore: number;
+  /** A gap in the loaded history: the turns from the `from`th on are numbered past the gap's `turns`. */
+  gap?: MinimapGap;
   /** ChatWindow's getTurnAnchors() over `messages`: the minimap groups as it renders. */
   turnAnchors: readonly boolean[];
   /** Each message's entry labels, index for index with `messages`. */
@@ -205,9 +207,20 @@ const OutlineMarkdown = memo(function OutlineMarkdown({ markdown }: { markdown: 
   );
 });
 
+export interface MinimapGap {
+  from: number;
+  turns: number;
+}
+
+/** A turn's number on its branch. */
+export function turnNumber(index: number, turnsBefore: number, gap?: MinimapGap): number {
+  return turnsBefore + index + 1 + (gap && index >= gap.from ? gap.turns : 0);
+}
+
 interface ChatMinimapTurnsListProps {
   nodes: readonly NodeInfo[];
   turnsBefore: number;
+  gap?: MinimapGap;
   activeIndex: number | null;
   touch?: boolean;
   emptyLabel?: string;
@@ -220,6 +233,7 @@ interface ChatMinimapTurnsListProps {
 export const ChatMinimapTurnsList = memo(function ChatMinimapTurnsList({
   nodes,
   turnsBefore,
+  gap,
   activeIndex,
   touch = false,
   emptyLabel,
@@ -259,7 +273,7 @@ export const ChatMinimapTurnsList = memo(function ChatMinimapTurnsList({
           >
             <span className={styles.number}>
               <span aria-hidden="true">
-                {String(turnsBefore + node.index + 1).padStart(2, "0")}
+                {String(turnNumber(node.index, turnsBefore, gap)).padStart(2, "0")}
               </span>
               {node.targetTurn.toolCount > 0 && (
                 <span
@@ -376,6 +390,7 @@ export const ChatMinimap = memo(function ChatMinimap({
   messageKeys,
   rowElements,
   turnsBefore,
+  gap,
   turnAnchors,
   messageLabels,
 }: Props) {
@@ -672,6 +687,7 @@ export const ChatMinimap = memo(function ChatMinimap({
           <ChatMinimapTurnsList
             nodes={allNodes}
             turnsBefore={turnsBefore}
+            gap={gap}
             activeIndex={nearestNodeIndex ?? activeIndex}
             // The chat's top sentinel pages the older history in.
             onEarlier={showEarlier}

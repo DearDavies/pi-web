@@ -89,3 +89,49 @@ export function memoBySessionState<T>(
   memos.set(session, { key, value });
   return value;
 }
+
+/** What `memoAcrossAppends()` keeps per session: the value, and the state of the session it is for. */
+export interface AppendMemo<E, T> {
+  key: readonly unknown[];
+  count: number;
+  leaf: E | undefined;
+  value: T;
+}
+
+/** `extend` could not carry the value over what was appended: compute it again. */
+export const RECOMPUTE = Symbol("recompute");
+
+/**
+ * `compute()` once per state of a session, like `memoBySessionState()`, but a
+ * state that only appended under the leaf the value was computed at (a run's
+ * steps, a rename) is carried on by `extend(value, appended)` over just the new
+ * entries, in file order. `extend` answers `RECOMPUTE` for what it cannot
+ * follow (a compaction, a label); a moved leaf or a reloaded file recomputes
+ * anyway. What depends on the branch, not only on every entry, needs this rather
+ * than a fold: the walk must land on the leaf itself, not on the last entry.
+ */
+export function memoAcrossAppends<E extends { id: string; parentId: string | null }, T>(
+  session: FoldableSession<E>,
+  memos: WeakMap<object, AppendMemo<E, T>>,
+  extra: readonly unknown[],
+  compute: () => T,
+  extend: (value: T, appended: readonly E[]) => T | typeof RECOMPUTE,
+): T {
+  const count = session.getEntryCount();
+  const leaf = session.getLeafEntry();
+  const memo = memos.get(session);
+  if (memo && memo.key.length === extra.length && memo.key.every((part, index) => part === extra[index])) {
+    if (memo.count === count && memo.leaf === leaf) return memo.value;
+    const appended = memo.leaf && count > memo.count ? appendedAlongLeaf(session, memo.leaf, count - memo.count) : undefined;
+    const value = appended ? extend(memo.value, appended) : RECOMPUTE;
+    if (value !== RECOMPUTE) {
+      memo.count = count;
+      memo.leaf = leaf;
+      memo.value = value;
+      return value;
+    }
+  }
+  const value = compute();
+  memos.set(session, { key: extra, count, leaf, value });
+  return value;
+}

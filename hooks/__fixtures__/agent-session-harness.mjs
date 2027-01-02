@@ -105,6 +105,7 @@ export async function renderSession(t, {
     }
     if (area === "agent" && sid && !sub) return server.status(sid, url);
     if (area === "sessions" && sid && sub === "state") return server.state(sid);
+    if (area === "sessions" && sid && sub === "context") return server.context ? server.context(sid, url) : {};
     if (area === "sessions" && sid && !sub) {
       readSessions.add(sid);
       return server.read(sid, url);

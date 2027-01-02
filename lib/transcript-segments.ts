@@ -33,20 +33,25 @@ function unusedKey(messageKey: string, used: ReadonlySet<string>): string {
   return key;
 }
 
-/** The turns of `messageKeys` from `from` on. Loose are those before the first anchor, unless history starts there. */
+/**
+ * The turns of `messageKeys` from `from` on. Loose are those before the first anchor, unless history
+ * starts there. A gap in the loaded history (`gapIndex`) ends a turn, and the history below it
+ * starts again: the rows on either side are no one turn.
+ */
 export function transcriptTurns(
   messageKeys: readonly string[],
   from: number,
   isAnchor: (index: number) => boolean,
   boundaryIndex: number,
   known: TranscriptKeys,
+  gapIndex = -1,
 ): TranscriptTurn[] {
   const turns: TranscriptTurn[] = [];
   const used = new Set<string>();
   for (let start = from; start < messageKeys.length;) {
     const anchored = isAnchor(start);
     let end = start + 1;
-    while (end < messageKeys.length && !isAnchor(end)) end += 1;
+    while (end < messageKeys.length && end !== gapIndex && !isAnchor(end)) end += 1;
     // Rows loaded above the part of the turn already shown join it under its key.
     let key: string | undefined;
     for (let index = start; index < end && key === undefined; index++) {
@@ -58,7 +63,7 @@ export function transcriptTurns(
     known.turns.set(messageKeys[start], key);
     // The first history page starts at a fixed entry count, so a turn longer than that page
     // begins without its anchor: a turn all the same, not loose messages.
-    turns.push({ key, start, end, anchored, loose: !anchored && (start !== 0 || start === boundaryIndex) });
+    turns.push({ key, start, end, anchored, loose: !anchored && ((start !== 0 && start !== gapIndex) || start === boundaryIndex) });
     start = end;
   }
   return turns;

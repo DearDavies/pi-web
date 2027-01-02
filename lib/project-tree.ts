@@ -3,6 +3,10 @@ import { withoutMessageSignatures } from "./message-signatures";
 import { isRecord } from "./is-record";
 import { userMessageLabel } from "./session-reference-block";
 import { sliceText } from "./text-cut";
+import { readEntryLabels, type EntryLabels } from "./entry-labels";
+import { memoAcrossAppends, RECOMPUTE, type AppendMemo, type FoldableSession } from "./session-entry-fold";
+import { fullEntriesOf } from "./session-view";
+import type { SessionEntry } from "./types";
 
 // BranchNavigator still traverses recursively, so keep the response tree shallow.
 export const MAX_PROJECTED_TREE_DEPTH = 200;
@@ -107,7 +111,7 @@ function appendPreviewText(current: string, value: unknown): string {
   return prefix + normalized.slice(0, remaining);
 }
 
-function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
+export function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
   if (entry.type !== "message" || !isRecord(entry.message) || typeof entry.message.role !== "string") {
     return undefined;
   }
@@ -150,10 +154,18 @@ function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
  * Keeps roots, branch points, and leaves while contracting single-child chains
  * without recursive traversal. Contracted entry IDs are attached to the next
  * visible node so the UI can still recognize an active leaf inside the chain.
+ *
+ * A tree of a view's slim entries (lib/session-view.ts) names how to read an
+ * entry whole: `previewOf` for the entries a preview is made from, `bodyOf`
+ * for the kept nodes' entries, when the reply carries them.
  */
 export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
-  nodes: T[]
+  nodes: T[],
+  read: { previewOf?: (entry: T["entry"]) => ProjectableEntry; bodyOf?: (entry: T["entry"]) => T["entry"] } = {},
 ): T[] {
+  const previewOf = read.previewOf
+    ? (entry: ProjectableEntry) => previewForEntry(entry.type === "message" ? read.previewOf!(entry as T["entry"]) : entry)
+    : previewForEntry;
   const keep = new Set<T>();
   const roots = new Set(nodes);
   const seen = new Set<T>();
@@ -177,18 +189,19 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
   }
 
   const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview): T => {
-    const message = node.entry.type === "message"
-      ? withoutMessageSignatures(node.entry.message)
-      : node.entry.message;
+    const entry = read.bodyOf && node.entry.type === "message" ? read.bodyOf(node.entry) : node.entry;
+    const message = entry.type === "message"
+      ? withoutMessageSignatures(entry.message)
+      : entry.message;
     return {
       ...node,
-      entry: message === node.entry.message ? node.entry : { ...node.entry, message },
+      entry: message === entry.message ? entry : { ...entry, message },
       children: [],
       ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
       ...(branchPreview ? { branchPreview } : {}),
     };
   };
-  const projectedRoots = nodes.map((node) => cloneNode(node, undefined, previewForEntry(node.entry)));
+  const projectedRoots = nodes.map((node) => cloneNode(node, undefined, previewOf(node.entry)));
   const tasks = nodes.map((source, index) => ({
     source,
     projected: projectedRoots[index],
@@ -207,7 +220,7 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
       const { node, compressedEntryIds, branchPreview } = pending.pop()!;
       if (flattenedSeen.has(node)) continue;
       flattenedSeen.add(node);
-      const nextPreview = branchPreview ?? previewForEntry(node.entry);
+      const nextPreview = branchPreview ?? previewOf(node.entry);
 
       if (keep.has(node)) {
         projectedParent.children.push(cloneNode(node, compressedEntryIds, nextPreview));
@@ -237,11 +250,11 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
       }
 
       const compressedEntryIds: string[] = [];
-      let branchPreview = previewForEntry(child.entry);
+      let branchPreview = previewOf(child.entry);
       while (!keep.has(child) && child.children.length === 1) {
         compressedEntryIds.push(child.entry.id);
         child = child.children[0];
-        branchPreview ??= previewForEntry(child.entry);
+        branchPreview ??= previewOf(child.entry);
       }
 
       if (!keep.has(child)) {
@@ -255,4 +268,159 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
   }
 
   return projectedRoots;
+}
+
+/**
+ * Where a session's leaf sits in its summary tree, when the leaf is a tree leaf
+ * under a parent: the node a run's next entries take over.
+ */
+export interface SummaryLeafSlot {
+  /** Child indexes from the root list down to the leaf's node. */
+  path: number[];
+  leafId: string;
+  /** Every id the node folds, `compressedCount` or the kept ones. */
+  compressedCount: number;
+  keptIds: string[];
+  preview?: BranchPreview;
+}
+
+/**
+ * The leaf's slot in `summary`, built from `source` (pi's `getTree()`), or
+ * undefined when the leaf is not a tree leaf (a moved leaf with children) or
+ * is a root: there, entries under it change the tree's shape, not one node.
+ */
+export function findSummaryLeafSlot(
+  source: readonly { entry: { id: string }; children: readonly unknown[] }[],
+  summary: SummaryTreeNode[],
+  leafId: string | null,
+): SummaryLeafSlot | undefined {
+  if (!leafId || source.some((root) => root.entry.id === leafId)) return undefined;
+  const pending = [...source];
+  let leaf: (typeof source)[number] | undefined;
+  while (!leaf && pending.length > 0) {
+    const node = pending.pop()!;
+    if (node.entry.id === leafId) leaf = node;
+    else for (const child of node.children as typeof source) pending.push(child);
+  }
+  if (!leaf || leaf.children.length > 0) return undefined;
+  // Each list knows the list and index it hangs from, so the path is built once, for the match.
+  type List = { siblings: SummaryTreeNode[]; up?: List; index: number };
+  const lists: List[] = [{ siblings: summary, index: -1 }];
+  while (lists.length > 0) {
+    const list = lists.pop()!;
+    const index = list.siblings.findIndex((node) => node.entry.id === leafId);
+    if (index >= 0) {
+      const node = list.siblings[index];
+      const path = [index];
+      for (let at: List | undefined = list; at?.up; at = at.up) path.unshift(at.index);
+      return {
+        path,
+        leafId,
+        compressedCount: node.compressedCount ?? node.compressedEntryIds?.length ?? 0,
+        keptIds: node.compressedEntryIds ?? [],
+        ...(node.branchPreview ? { preview: node.branchPreview } : {}),
+      };
+    }
+    list.siblings.forEach((node, childIndex) => lists.push({ siblings: node.children, up: list, index: childIndex }));
+  }
+  return undefined;
+}
+
+/**
+ * The summary tree after `appended` went on under the leaf of `slot`: the old
+ * leaf now has one child, so it joins the chain the node folds, and the newest
+ * entry becomes the node, as `projectTreeForResponse()` and `toSummaryTree()`
+ * would build it again (the same ids kept: the labeled ones, and the leaf is the
+ * node itself). Undefined when a label entry came with them: labels decide
+ * which folded ids stay, so the tree is built again.
+ *
+ * A new tree and slot, never a change to `tree`: an earlier read may still hold
+ * it across an await before it serializes, and its leaf must stay in it. Only
+ * the nodes on the path to the leaf are copied; the rest is shared.
+ */
+export function extendSummaryTreeAtLeaf(
+  tree: SummaryTreeNode[],
+  slot: SummaryLeafSlot,
+  appended: readonly { id: string; parentId: string | null; type: string; timestamp?: string; message?: unknown }[],
+  labels: Record<string, string> | undefined,
+  previewOf: (entry: ProjectableEntry) => BranchPreview | undefined = previewForEntry,
+): { tree: SummaryTreeNode[]; slot: SummaryLeafSlot } | undefined {
+  const leaf = appended.at(-1);
+  if (!leaf || appended.some((entry) => entry.type === "label")) return undefined;
+  const keptIds = labels?.[slot.leafId] ? [...slot.keptIds, slot.leafId] : slot.keptIds;
+  const compressedCount = slot.compressedCount + appended.length;
+  let preview = slot.preview;
+  for (const entry of appended) preview ??= previewOf(entry);
+  const node: SummaryTreeNode = {
+    entry: { id: leaf.id, parentId: leaf.parentId ?? null, type: leaf.type, timestamp: leaf.timestamp ?? "" },
+    children: [],
+    ...(keptIds.length ? { compressedEntryIds: keptIds } : {}),
+    ...(keptIds.length < compressedCount ? { compressedCount } : {}),
+    ...(preview ? { branchPreview: preview } : {}),
+  };
+  const roots = [...tree];
+  let siblings = roots;
+  for (let depth = 0; depth < slot.path.length - 1; depth++) {
+    const index = slot.path[depth];
+    const copy = { ...siblings[index], children: [...siblings[index].children] };
+    siblings[index] = copy;
+    siblings = copy.children;
+  }
+  siblings[slot.path.at(-1)!] = node;
+  return {
+    tree: roots,
+    slot: { path: slot.path, leafId: leaf.id, compressedCount, keptIds, ...(preview ? { preview } : {}) },
+  };
+}
+
+/** What `readSessionTree()` reads: a `SessionManager`, or a file's view (lib/session-view.ts). */
+export interface TreeSession extends FoldableSession<SessionEntry> {
+  getLeafId(): string | null;
+  getLabel(id: string): string | undefined;
+  getTree(): SessionTreeInput[];
+}
+
+type SessionTreeInput = { entry: SessionEntry; children: SessionTreeInput[] };
+
+interface SessionTree {
+  tree: unknown;
+  labels: EntryLabels | undefined;
+  leafSlot?: SummaryLeafSlot;
+}
+
+const treeBySession = new WeakMap<object, AppendMemo<SessionEntry, SessionTree>>();
+
+/**
+ * The session route's tree and labels. Every entry goes into them, so they are
+ * kept per state of the session: a repeated read (another tab, a prefetch, a
+ * revalidation) builds neither again, and a summary read after a run moves the
+ * leaf's node down the entries it appended (`extendSummaryTreeAtLeaf()`)
+ * instead of building pi's `getTree()` and its projection again. A tree handed
+ * out is never changed afterwards: a read that still holds it keeps its own
+ * leaf. One tree per session manager or view, dropped with it. `labelEntries`
+ * holds at least every label entry in file order (`readEntryLabels()`).
+ *
+ * A view's slim entries are read whole only where the reply carries them: the
+ * previews and, in the full format, the kept nodes.
+ */
+export function readSessionTree(
+  session: TreeSession,
+  summary: boolean,
+  labelEntries: () => readonly SessionEntry[],
+): { tree: unknown; labels: EntryLabels | undefined } {
+  const whole = (entry: unknown) => fullEntriesOf(session, [entry as SessionEntry])[0];
+  const { tree, labels } = memoAcrossAppends(session, treeBySession, [summary], () => {
+    // Beside the tree, not in it: the projection folds an entry into its chain, and the summary keeps no labels.
+    const labels = readEntryLabels(labelEntries(), (entryId) => session.getLabel(entryId));
+    const source = session.getTree();
+    const projected = projectTreeForResponse(source, { previewOf: whole, ...(summary ? {} : { bodyOf: whole }) });
+    if (!summary) return { labels, tree: projected };
+    const leafId = session.getLeafId();
+    const tree = toSummaryTree(projected, { keepEntryId: (entryId) => entryId === leafId || Boolean(labels?.[entryId]) });
+    return { labels, tree, leafSlot: findSummaryLeafSlot(source, tree, leafId) };
+  }, (value, appended) => {
+    const next = value.leafSlot && extendSummaryTreeAtLeaf(value.tree as SummaryTreeNode[], value.leafSlot, appended, value.labels, (entry) => previewForEntry(entry.type === "message" ? whole(entry) : entry));
+    return next ? { labels: value.labels, tree: next.tree, leafSlot: next.slot } : RECOMPUTE;
+  });
+  return { tree, labels };
 }

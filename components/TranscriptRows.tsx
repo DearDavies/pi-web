@@ -377,7 +377,8 @@ const StepRows = memo(function StepRows(props: RowsProps) {
   return <div className={TRANSCRIPT_STEPS_CLASS}>{rows}</div>;
 }, sameRows);
 
-type TurnDisplay = "flat" | "normal" | "fold";
+// "cut": a turn the gap in the history cuts (turnDisplays()).
+type TurnDisplay = "flat" | "normal" | "fold" | "cut";
 
 interface TurnProps extends RowsProps {
   display: TurnDisplay;
@@ -392,8 +393,11 @@ const TurnRows = memo(function TurnRows(props: TurnProps) {
   const { t } = useI18n();
   // The copies a finished turn passes MessageView (see getFinalAnswerViews).
   const [views] = useState(() => new WeakMap<AssistantMessage, FinalAnswerViews>());
-  const finalIdx = display === "flat" ? -1 : findFinalAssistantIndex(rows.messages, rows.anchored ? rows.start : rows.start - 1, rows.end);
-  if (finalIdx >= 0) return <>{renderFinishedTurn(rows, finalIdx, views, recovery, display === "fold", t)}</>;
+  const firstStep = rows.anchored ? rows.start + 1 : rows.start;
+  const finalIdx = display === "flat" ? -1
+    : display === "cut" ? (rows.end > firstStep ? rows.end - 1 : -1)
+    : findFinalAssistantIndex(rows.messages, firstStep - 1, rows.end);
+  if (finalIdx >= 0) return <>{renderFinishedTurn(rows, finalIdx, views, recovery, display !== "normal", display === "cut", t)}</>;
 
   const pieces = transcriptPieces(rows.messages, rows.messageKeys, rows.start, rows.end, known);
   // From the end up: whether a reply of this turn follows each piece.
@@ -426,6 +430,8 @@ function renderFinishedTurn(
   views: WeakMap<AssistantMessage, FinalAnswerViews>,
   recovery: TranscriptRecovery | undefined,
   foldEarlier: boolean,
+  /** Cut by the gap: its answer is not loaded, so every step loaded goes in the fold. */
+  cut: boolean,
   t: Translate,
 ): ReactNode[] {
   const { context, messages, entryIds, messageKeys, labels: messageLabels, toolResults, start, end } = rows;
@@ -438,8 +444,8 @@ function renderFinishedTurn(
   // the run brings the session file's entry (the only kind with an entry id).
   const turnDurationMs = rows.anchored && entryIds[start] ? getTurnDurationMs(messages, start, end) : undefined;
 
-  const finalViews = getFinalAnswerViews(views, messages[finalAssistantIdx] as AssistantMessage);
-  const finalAnswerMessage = finalViews.answer;
+  const finalViews = cut ? null : getFinalAnswerViews(views, messages[finalAssistantIdx] as AssistantMessage);
+  const finalAnswerMessage = finalViews?.answer ?? null;
 
   const processViews: ReactNode[] = [];
   // processViews also holds the notice lines of steps that show nothing else.
@@ -465,7 +471,7 @@ function renderFinishedTurn(
       processLabels.push(...(messageLabels?.[processIdx] ?? []));
       continue;
     }
-    const message = processIdx === finalAssistantIdx ? finalViews.process : processMessage;
+    const message = processIdx === finalAssistantIdx && finalViews ? finalViews.process : processMessage;
     // The final message's notices go under its answer when it has one.
     const withNotices = processIdx !== finalAssistantIdx || !finalAnswerMessage;
     if (withNotices) processLabels.push(...(messageLabels?.[processIdx] ?? []));
@@ -509,7 +515,7 @@ function renderFinishedTurn(
         {processLabelMark}
         {/* Switching between answered and unanswered leaves resets the group.
             A new prompt or a continuation after compaction only changes its default. */}
-        <ProcessDetailsGroup key={answered ? "answered" : "unanswered"} messageCount={processMessageCount} toolCallCount={processToolCount} durationMs={turnDurationMs} cost={sumCost(messages.slice(firstStepIdx, finalAssistantIdx + 1))} cacheMisses={summarizeCacheMisses(foldedMessages)} defaultExpanded={!answered && !foldEarlier} reveal={revealProcess} t={t}>
+        <ProcessDetailsGroup key={answered || cut ? "answered" : "unanswered"} messageCount={processMessageCount} toolCallCount={processToolCount} durationMs={turnDurationMs} cost={sumCost(messages.slice(firstStepIdx, finalAssistantIdx + 1))} cacheMisses={summarizeCacheMisses(foldedMessages)} defaultExpanded={!answered && !foldEarlier} reveal={revealProcess} t={t}>
           {processViews}
         </ProcessDetailsGroup>
       </div>,
@@ -528,7 +534,7 @@ function renderFinishedTurn(
         for (const b of (m as AssistantMessage).content ?? []) turnContent.push(b);
       }
     }
-    const writtenFiles = keepWrittenFiles(finalViews, extractTurnWrittenFiles(turnContent, toolResults, context.cwd));
+    const writtenFiles = keepWrittenFiles(finalViews!, extractTurnWrittenFiles(turnContent, toolResults, context.cwd));
     rendered.push(renderRow(rows, finalAssistantIdx, {
       messageOverride: finalAnswerMessage,
       writtenFiles,
@@ -551,13 +557,20 @@ function renderFinishedTurn(
  */
 function turnDisplays(
   turns: readonly TranscriptTurn[], messages: readonly AgentMessage[], entryIds: readonly string[],
-  liveUserEntryIds: TranscriptContext["liveUserEntryIds"], live: boolean,
+  liveUserEntryIds: TranscriptContext["liveUserEntryIds"], live: boolean, gapIndex: number,
 ): TurnDisplay[] {
   const displays: TurnDisplay[] = [];
   let foldPrevious = false;
   for (let i = turns.length - 1; i >= 0; i--) {
     const { start, end, loose } = turns[i];
     const anchor = messages[start];
+    // A turn the gap cuts may have its answer in the gap: folded, as the whole turn would show,
+    // and not open until that answer lands and folds it under the reader.
+    if (end === gapIndex && !loose) {
+      displays[i] = "cut";
+      foldPrevious = false;
+      continue;
+    }
     const next = messages[end];
     let last = end - 1;
     while (last >= start && messages[last].role !== "assistant") last--;
@@ -565,7 +578,7 @@ function turnDisplays(
     const stopped = reply?.role === "assistant" && reply.stopReason === "aborted";
     // Another tab can see agent_start before the new prompt. Keep the stopped
     // group mounted, including anything the reader opened in it.
-    if (loose || (live && !next && !stopped)) {
+    if (loose || (live && end === messages.length && !stopped)) {
       displays[i] = "flat";
       foldPrevious = false;
       continue;
@@ -588,6 +601,10 @@ interface TranscriptRowsProps extends TranscriptData {
   turnAnchors: readonly boolean[];
   /** The side chat's boundary message, -1 for none. */
   boundaryIndex: number;
+  /** The first message below a gap in the loaded history (lib/chat-lazy-load.ts HistoryGap), -1 for none. */
+  gapIndex: number;
+  /** The gap's row, which loads what is in it as it comes into view. */
+  attachGap: (element: HTMLDivElement | null) => void;
   /** A run is under way or a reply streams: the last turn shows message by message. */
   live: boolean;
   isStreaming: boolean;
@@ -602,18 +619,19 @@ interface TranscriptRowsProps extends TranscriptData {
  * its clock renders the turn, and in a running turn the group of steps, that holds it.
  */
 export const TranscriptRows = memo(function TranscriptRows({
-  context, from, turnAnchors, boundaryIndex, live, isStreaming, recovery, lastUserRowRef, attachRows, ...data
+  context, from, turnAnchors, boundaryIndex, gapIndex, attachGap, live, isStreaming, recovery, lastUserRowRef, attachRows, ...data
 }: TranscriptRowsProps) {
   const { messages, messageKeys, entryIds } = data;
+  const { t } = useI18n();
   const [known] = useState(createTranscriptKeys);
   const turns = useMemo(
-    () => transcriptTurns(messageKeys, from, (index) => Boolean(turnAnchors[index - from]), boundaryIndex, known),
-    [messageKeys, from, turnAnchors, boundaryIndex, known],
+    () => transcriptTurns(messageKeys, from, (index) => Boolean(turnAnchors[index - from]), boundaryIndex, known, gapIndex),
+    [messageKeys, from, turnAnchors, boundaryIndex, known, gapIndex],
   );
 
   const displays = useMemo(
-    () => turnDisplays(turns, messages, entryIds, context.liveUserEntryIds, live),
-    [turns, messages, entryIds, context.liveUserEntryIds, live],
+    () => turnDisplays(turns, messages, entryIds, context.liveUserEntryIds, live, gapIndex),
+    [turns, messages, entryIds, context.liveUserEntryIds, live, gapIndex],
   );
 
   // The prompt a send anchors at the top: read by the chat's own layout effects, which run after this one.
@@ -623,26 +641,27 @@ export const TranscriptRows = memo(function TranscriptRows({
     lastUserRowRef.current = index >= from ? context.rowElements.get(messageKeys[index]) ?? null : null;
   });
 
-  return (
-    <div ref={attachRows} className="transcript-rows">
-      {turns.map((turn, index) => {
-        const last = turn.end === messages.length;
-        return (
-          <TurnRows
-            key={turn.key}
-            {...data}
-            context={context}
-            known={known}
-            start={turn.start}
-            end={turn.end}
-            anchored={turn.anchored}
-            replied={false}
-            streamingBelow={last && isStreaming}
-            display={displays[index]}
-            recovery={last && !isStreaming ? recovery : undefined}
-          />
-        );
-      })}
-    </div>
-  );
+  // One list of siblings, the gap's row among the turns: in a nested array a turn would remount as the gap comes and goes.
+  const rows: ReactNode[] = [];
+  turns.forEach((turn, index) => {
+    // The mirror of the line above the history. It has no entry id: the reader's place is kept by the rows around it.
+    if (turn.start === gapIndex) rows.push(<div key="history-gap" ref={attachGap} data-history-gap="" className="py-3 text-center text-xs text-text-muted">{t("chat.loadBetween")}</div>);
+    const last = turn.end === messages.length;
+    rows.push(
+      <TurnRows
+        key={turn.key}
+        {...data}
+        context={context}
+        known={known}
+        start={turn.start}
+        end={turn.end}
+        anchored={turn.anchored}
+        replied={false}
+        streamingBelow={last && isStreaming}
+        display={displays[index]}
+        recovery={last && !isStreaming ? recovery : undefined}
+      />,
+    );
+  });
+  return <div ref={attachRows} className="transcript-rows">{rows}</div>;
 });

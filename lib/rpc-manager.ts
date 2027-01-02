@@ -26,6 +26,7 @@ import type {
   SubagentSessionStatus,
 } from "./types";
 import { WebPluginHost } from "./web-plugins";
+import { isLazyBodyCandidate, openLazySessionManager } from "./session-lazy-bodies";
 import {
   createSubagentExtension,
   preferPiWebSubagentExtension,
@@ -48,7 +49,8 @@ import {
   sideRequestToolNames,
 } from "./side-session";
 import { createSideChatToolPolicyExtension } from "./side-tool-policy";
-import { createSubagentController, getLiveSubagentStatus } from "./subagent-runtime";
+import { createSubagentController, getLiveSubagentStatus, liveSubagentStatusKey } from "./subagent-runtime";
+import { applySplices, listChangeOf, recordListChange } from "./list-splices";
 import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
@@ -338,7 +340,7 @@ export async function renameRpcSession(sessionId: string, name: string, writeToD
     const wrapper = getRegistry().get(sessionId);
     if (wrapper?.isAlive()) {
       wrapper.inner.setSessionName(name);
-      invalidateSessionListCache();
+      invalidateSessionListCache(wrapper.sessionFile || undefined);
       return true;
     }
     const pending = getLocks().get(sessionId) ?? closingRpcSessionWait(sessionId);
@@ -393,7 +395,7 @@ export async function setRpcSessionTools(
     }
     if (toolNames === undefined) appendClearedSessionToolSelection(manager);
     else appendSessionToolSelection(manager, toolNames);
-    invalidateSessionListCache();
+    invalidateSessionListCache(sessionFile);
     const started = await startRpcSession(sessionId, sessionFile, undefined);
     return { session: started.session, sessionId: started.realSessionId, recreated: false };
   }
@@ -413,7 +415,7 @@ export async function setRpcSessionTools(
     || existing.isChatOnly() !== (toolNames.length === 0);
   if (toolNames === undefined) appendClearedSessionToolSelection(existing.inner.sessionManager);
   else appendSessionToolSelection(existing.inner.sessionManager, toolNames);
-  invalidateSessionListCache();
+  invalidateSessionListCache(existing.sessionFile || undefined);
 
   if (toolNames !== undefined && !crossesChatOnlyBoundary) {
     existing.setActiveToolSelection(toolNames);
@@ -491,13 +493,55 @@ export function subagentDisplayStatus(sessionId: string, persisted: SubagentSess
   return getLiveSubagentStatus(sessionId) ?? settleOrphanedSubagentStatus(persisted);
 }
 
+/** Each row's displayed copy, kept while it shows the same status: an unchanged list stays the same objects. */
+const displayedRows = new WeakMap<SessionInfo, SessionInfo>();
+
+function displayRow(session: SessionInfo): SessionInfo {
+  const relation = session.relation;
+  if (relation?.kind !== "subagent") return session;
+  const status = subagentDisplayStatus(session.id, relation.status);
+  if (status === relation.status) return session;
+  const kept = displayedRows.get(session);
+  if (kept?.relation?.kind === "subagent" && kept.relation.status === status) return kept;
+  const shown = { ...session, relation: { ...relation, status } };
+  displayedRows.set(session, shown);
+  return shown;
+}
+
+/** Everything subagentDisplayStatus() reads besides the row: which sessions run, and the live runs. */
+function subagentDisplayKey(): string {
+  let key = "";
+  for (const [id, session] of getRegistry()) if (typeof session.isRunning === "function" && session.isRunning()) key += `${id}\0`;
+  return `${key}\n${liveSubagentStatusKey()}`;
+}
+
+/** The displayed list per list and what it was displayed under. */
+const displayedLists = new WeakMap<SessionInfo[], { key: string; shown: SessionInfo[] }>();
+
+/**
+ * The list as pages see it: each subagent row with its display status. While nothing it reads
+ * has changed, a list spliced from one displayed before is displayed by its new rows alone, and
+ * a list that changes no row is given back as it is.
+ */
 export function withSubagentDisplayStatus(sessions: SessionInfo[]): SessionInfo[] {
-  return sessions.map((session) => {
-    const relation = session.relation;
-    if (relation?.kind !== "subagent") return session;
-    const status = subagentDisplayStatus(session.id, relation.status);
-    return status === relation.status ? session : { ...session, relation: { ...relation, status } };
-  });
+  const key = subagentDisplayKey();
+  const known = displayedLists.get(sessions);
+  if (known?.key === key) return known.shown;
+  const change = listChangeOf(sessions);
+  const before = change && displayedLists.get(change.previous as SessionInfo[]);
+  let shown: SessionInfo[];
+  if (change && before?.key === key) {
+    const spliced = applySplices(before.shown, change.splices, displayRow);
+    const unchanged = before.shown === change.previous
+      && spliced.splices.every((splice, i) => splice.insert.every((row, j) => row === change.splices[i].insert[j]));
+    shown = unchanged ? sessions : spliced.next;
+    if (!unchanged) recordListChange(shown, before.shown, spliced.splices);
+  } else {
+    shown = sessions.map(displayRow);
+    if (shown.every((row, index) => row === sessions[index])) shown = sessions;
+  }
+  displayedLists.set(sessions, { key, shown });
+  return shown;
 }
 
 /**
@@ -770,6 +814,47 @@ function openParentModelRuntime(entries: readonly SessionEntry[]): ModelRuntime 
   return parent?.isAlive() ? parent.inner.modelRuntime as ModelRuntime : undefined;
 }
 
+let openTurns: Promise<void> = Promise.resolve();
+let queuedParses = 0;
+let parsedThisTurn = false;
+
+/** Whether a start may parse its file now: one synchronous parse per turn of the event loop. */
+function takeParseTurn(): boolean {
+  if (parsedThisTurn || queuedParses > 0) return false;
+  parsedThisTurn = true;
+  setImmediate(() => { parsedThisTurn = false; });
+  return true;
+}
+
+/**
+ * The manager a start writes through, when it could not take one at once. pi's
+ * `SessionManager.open()` parses in one synchronous call, so starts that come together parse
+ * one per turn of the event loop, with the requests that came meanwhile in between; a long file
+ * is read asynchronously and keeps its old bodies on disk (lib/session-lazy-bodies.ts).
+ */
+async function openStartManager(sessionFile: string): Promise<SessionManager | null> {
+  const lazy = await openLazySessionManager(sessionFile);
+  if (lazy) {
+    // A read may have left a whole manager of this file for the start: it is not needed now.
+    takeSessionManager(sessionFile);
+    return lazy;
+  }
+  queuedParses++;
+  // Two immediates: the first runs in this turn's check phase, the second after the next poll.
+  const turn = openTurns.then(() => new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve))));
+  openTurns = turn;
+  try {
+    await turn;
+  } finally {
+    queuedParses--;
+  }
+  parsedThisTurn = true;
+  setImmediate(() => { parsedThisTurn = false; });
+  // SDK open() creates a fresh session for a missing path.
+  if (!existsSync(sessionFile)) return null;
+  return takeSessionManager(sessionFile) ?? SessionManager.open(sessionFile, undefined);
+}
+
 /**
  * Get or create an AgentSession for the given session.
  * For new sessions (sessionFile === ""), pi generates its own id.
@@ -783,6 +868,7 @@ export async function startRpcSession(
   sessionFile: string,
   cwd: string | undefined,
   options: RpcSessionStartOptions = {},
+  openedManager?: SessionManager,
 ): Promise<{ session: AgentSessionWrapper; realSessionId: string }> {
   const { initialModel, allowInitialModelFallback, thinkingLevel } = options;
   const requestedToolNames = options.toolNames === undefined
@@ -818,8 +904,28 @@ export async function startRpcSession(
       throw refusal("Session not found", 404);
     }
     // The page's read of the session usually parsed the file just now: write through that
-    // manager rather than parse it again. The read cache gives it up either way.
-    sessionManager = takeSessionManager(sessionFile) ?? SessionManager.open(sessionFile, undefined);
+    // manager rather than parse it again. The read cache gives it up either way. A long file
+    // is opened with its old bodies left on disk instead (lib/session-lazy-bodies.ts).
+    const taken = openedManager ?? (isLazyBodyCandidate(sessionFile)
+      ? undefined
+      : takeSessionManager(sessionFile) ?? (takeParseTurn() ? SessionManager.open(sessionFile, undefined) : undefined));
+    if (!taken) {
+      const opening: Promise<{ session: AgentSessionWrapper; realSessionId: string }> = openStartManager(sessionFile).then((manager) => {
+        if (locks.get(sessionId) === opening) locks.delete(sessionId);
+        if (!manager) {
+          invalidateSessionPathCache(sessionId);
+          invalidateSessionListCache();
+          throw refusal("Session not found", 404);
+        }
+        return startRpcSession(sessionId, sessionFile, cwd, options, manager);
+      }, (error) => {
+        if (locks.get(sessionId) === opening) locks.delete(sessionId);
+        throw error;
+      });
+      locks.set(sessionId, opening);
+      return opening;
+    }
+    sessionManager = taken;
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, undefined);

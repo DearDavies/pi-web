@@ -32,7 +32,7 @@ import {
   type SessionViewSnapshot,
 } from "@/lib/session-view-cache";
 import { sessionViewFlight, sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
-import { fromLoadedStart, HISTORY_PAGE_SIZE } from "@/lib/chat-lazy-load";
+import { fromLoadedStart, HISTORY_PAGE_SIZE, historyGapIndex, type HistoryGap } from "@/lib/chat-lazy-load";
 import type { EntryLabels } from "@/lib/entry-labels";
 import { getUserMessageDraftImages, getUserMessageText, restoreHistoryUploads } from "@/lib/composer-images";
 import { skillExpansionToCommand } from "@/lib/slash-display";
@@ -85,6 +85,10 @@ export interface SessionData {
     oldestEntryId: string | null;
     hasMore: boolean;
     turnsBefore: number;
+    /** A page beside a gap (SessionContext's). */
+    gapAfter?: string | null;
+    /** The gap a read kept under a reader above it (fromLoadedStart()). */
+    gap?: HistoryGap | null;
     thinkingLevel: string;
     model: { provider: string; modelId: string } | null;
   };
@@ -96,6 +100,12 @@ export interface SessionData {
 
 /** The answer to a read that named the revision on screen (`known`), while the session is still at it. */
 type UnchangedSessionRead = Pick<SessionData, "sessionId" | "filePath" | "leafId" | "toolNames" | "snapshotRevision"> & { unchanged: true };
+
+// The cached view covers paged-in ids too, or the unmount drops it (snapshotCoversLoadedEntries()).
+function addSnapshotEntryIds(sid: string, added: readonly string[]): void {
+  const snapshot = getSessionViewSnapshot(sid);
+  if (snapshot && added.length > 0) setSessionViewSnapshot({ ...snapshot, loadedEntryIds: [...added, ...snapshot.loadedEntryIds] });
+}
 
 function sessionDataOfSnapshot(sid: string, cached: SessionViewSnapshot): SessionData {
   return {
@@ -418,6 +428,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [historyCursor, setHistoryCursor] = useState<string | null>(null);
   const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
   const [earlierTurnCount, setEarlierTurnCount] = useState(0);
+  // Rows around a far search hit, apart from the tail (lib/chat-lazy-load.ts).
+  const [historyGap, setHistoryGap] = useState<HistoryGap | null>(null);
   // Outside React state: a streamed chunk must not re-render the whole chat (see StreamingStore).
   const [streamingStore] = useState(createStreamingStore);
   const dispatch = streamingStore.dispatch;
@@ -556,6 +568,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const historyCursorRef = useRef<string | null>(null);
   const hasEarlierMessagesRef = useRef(false);
   const earlierTurnCountRef = useRef(0);
+  const historyGapRef = useRef<HistoryGap | null>(null);
 
   sessionPropIdRef.current = session?.id ?? null;
   dataRef.current = data;
@@ -565,6 +578,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   historyCursorRef.current = historyCursor;
   hasEarlierMessagesRef.current = hasEarlierMessages;
   earlierTurnCountRef.current = earlierTurnCount;
+  historyGapRef.current = historyGap;
   const isReadingHistoryRef = useRef(isReadingHistory);
   isReadingHistoryRef.current = isReadingHistory;
   isCompactingRef.current = isCompacting;
@@ -835,6 +849,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setHistoryCursor(null);
           setHasEarlierMessages(false);
           setEarlierTurnCount(0);
+          setHistoryGap(null);
           setError(null);
           shownRevisionRef.current = null;
         }
@@ -889,6 +904,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         oldestEntryId: historyCursorRef.current,
         hasMore: hasEarlierMessagesRef.current,
         turnsBefore: earlierTurnCountRef.current,
+        gap: historyGapRef.current,
       };
       const preserveLoaded = revisionUnchanged || keepPendingBubble;
       const view: SessionData = preserveLoaded
@@ -908,6 +924,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           oldestEntryId: historyCursorRef.current,
           hasMore: hasEarlierMessagesRef.current,
           turnsBefore: earlierTurnCountRef.current,
+          gap: historyGapRef.current,
           summaryTree: d.treeFormat === "summary" ? d.tree : cached?.summaryTree,
           ...(d.labels ? { labels: d.labels } : {}),
           thinkingLevel: d.context.thinkingLevel,
@@ -928,6 +945,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setHistoryCursor(view.context.oldestEntryId);
         setHasEarlierMessages(view.context.hasMore);
         setEarlierTurnCount(view.context.turnsBefore ?? 0);
+        setHistoryGap(view.context.gap ?? null);
       }
       // Tool-preset state is independent of the view cache: it must be applied
       // on every read, cached window or not (#700).
@@ -964,13 +982,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [applyExtensionDisplays, applyLiveUsage, applySessionRead, closeEvents, maintainEventsConnected, readAgain, setToolPresetState, syncLiveModel]);
   loadSessionRef.current = loadSession;
 
-  const loadContext = useCallback(async (sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; through?: string; signal?: AbortSignal }) => {
+  const loadContext = useCallback(async function load(sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; through?: string; signal?: AbortSignal }, retry = true): Promise<SessionData["context"] | undefined> {
     try {
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1" });
       if (leafId) params.set("leafId", leafId);
+      // A hit not loaded while the rows around another one are: it is looked for up from the
+      // tail, and the rows above the gap go.
+      const gap = before && options?.through ? historyGapRef.current : null;
       // Page upward: ask the server for the `tail` ancestors preceding `before`,
       // then prepend them. Omitting `before` fetches the most-recent `tail`.
-      if (before) params.set("before", before);
+      const from = gap?.before ?? before;
+      if (from) params.set("before", from);
       if (options?.tail) params.set("tail", String(options.tail));
       if (options?.through) params.set("through", options.through);
       const url = `/api/sessions/${encodeURIComponent(sid)}/context?${params}`;
@@ -979,15 +1001,38 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // No context: `through` is not on this branch.
       const { context: page } = await res.json() as { context: SessionData["context"] | null };
       if (sessionIdRef.current !== sid || options?.signal?.aborted || !sessionHookMountedRef.current || !page) return;
+      // The loaded messages the page goes above: all of them, or those of the tail below a gap. A
+      // hit's page goes above the stretch it was asked from, as things are now: a read that landed
+      // meanwhile may have replaced the rows around an earlier hit.
+      const now = historyGapRef.current;
+      const keep = !options?.through ? 0
+        : now ? (now.before === from ? historyGapIndex(entryIdsRef.current, now) : -1)
+        : historyCursorRef.current === from ? 0 : -1;
+      // That stretch moved meanwhile (a page into the gap, a read): ask again from where it is now,
+      // or the hit would not show.
+      if (keep < 0) return retry && historyCursorRef.current ? await load(sid, leafId, historyCursorRef.current, options, false) : undefined;
+      const tailStart = now?.tailStart ?? entryIdsRef.current[0];
+      // A window around a far hit leaves a gap above the rows loaded before.
+      const nextGap: HistoryGap | null = from && typeof page.gapAfter === "string" && tailStart ? {
+        after: page.gapAfter,
+        before: from,
+        tailStart,
+        turnsBefore: now?.turnsBefore ?? earlierTurnCountRef.current,
+      } : null;
       setHistoryCursor(page.oldestEntryId);
       setHasEarlierMessages(page.hasMore);
       setEarlierTurnCount(page.turnsBefore ?? 0);
+      // Another page above keeps the gap below it.
+      if (!before || options?.through) {
+        historyGapRef.current = nextGap;
+        setHistoryGap(nextGap);
+      }
       setData((prev) => {
         if (!prev || prev.sessionId !== sid) return prev;
         const context = before ? {
           ...prev.context,
-          messages: [...page.messages, ...prev.context.messages],
-          entryIds: [...page.entryIds, ...prev.context.entryIds],
+          messages: [...page.messages, ...prev.context.messages.slice(keep)],
+          entryIds: [...page.entryIds, ...prev.context.entryIds.slice(keep)],
           oldestEntryId: page.oldestEntryId,
           hasMore: page.hasMore,
           turnsBefore: page.turnsBefore,
@@ -996,19 +1041,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
       if (before) {
         // Older page: prepend so scroll position stays anchored.
-        setMessages((prev) => [...page.messages, ...prev]);
-        setEntryIds((prev) => [...page.entryIds, ...prev]);
+        setMessages((prev) => [...page.messages, ...prev.slice(keep)]);
+        setEntryIds((prev) => [...page.entryIds, ...prev.slice(keep)]);
         // Record the paged-in ids in the cached view so the unmount check
         // (`snapshotCoversLoadedEntries`) keeps the wider window instead of
         // dropping the snapshot.
-        const addedEntryIds = page.entryIds ?? [];
-        const snapshot = getSessionViewSnapshot(sid);
-        if (snapshot && addedEntryIds.length > 0) {
-          setSessionViewSnapshot({
-            ...snapshot,
-            loadedEntryIds: [...addedEntryIds, ...snapshot.loadedEntryIds],
-          });
-        }
+        addSnapshotEntryIds(sid, page.entryIds ?? []);
       } else {
         setMessages(page.messages);
         setEntryIds(page.entryIds ?? []);
@@ -1016,6 +1054,40 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return page;
     } catch (e) {
       if (!options?.signal?.aborted) console.error("Failed to load context:", e);
+    }
+  }, []);
+
+  // A page into the gap below the rows around a far search hit: down from them, or up from the
+  // tail. It goes in between the two, and once they meet the gap is gone.
+  const loadGapPage = useCallback(async (sid: string, leafId: string | null, side: "below" | "above") => {
+    const gap = historyGapRef.current;
+    if (!gap) return;
+    try {
+      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1", before: gap.before, gapAfter: gap.after });
+      if (leafId) params.set("leafId", leafId);
+      if (side === "below") params.set("down", "1");
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/context?${params}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { context: page } = await res.json() as { context: SessionData["context"] | null };
+      if (sessionIdRef.current !== sid || !sessionHookMountedRef.current || !page || historyGapRef.current !== gap) return;
+      const at = historyGapIndex(entryIdsRef.current, gap);
+      if (at < 0) return;
+      const nextGap: HistoryGap | null = typeof page.gapAfter !== "string" ? null : side === "below"
+        ? { ...gap, after: page.gapAfter }
+        : { ...gap, before: page.oldestEntryId ?? gap.before, tailStart: page.entryIds[0] ?? gap.tailStart, turnsBefore: page.turnsBefore };
+      const insert = <T,>(list: readonly T[], added: readonly T[]) => [...list.slice(0, at), ...added, ...list.slice(at)];
+      historyGapRef.current = nextGap;
+      setHistoryGap(nextGap);
+      setMessages((prev) => insert(prev, page.messages));
+      setEntryIds((prev) => insert(prev, page.entryIds));
+      setData((prev) => (!prev || prev.sessionId !== sid ? prev : {
+        ...prev,
+        context: { ...prev.context, messages: insert(prev.context.messages, page.messages), entryIds: insert(prev.context.entryIds, page.entryIds) },
+      }));
+      addSnapshotEntryIds(sid, page.entryIds);
+      return page;
+    } catch (e) {
+      console.error("Failed to load context:", e);
     }
   }, []);
 
@@ -2827,12 +2899,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     historyCursorRef.current = cached.oldestEntryId;
     hasEarlierMessagesRef.current = cached.hasMore;
     earlierTurnCountRef.current = cached.turnsBefore;
+    historyGapRef.current = cached.gap ?? null;
     setActiveLeafId(cached.leafId);
     setMessages(cached.messages);
     setEntryIds(cached.entryIds);
     setHistoryCursor(cached.oldestEntryId);
     setHasEarlierMessages(cached.hasMore);
     setEarlierTurnCount(cached.turnsBefore);
+    setHistoryGap(cached.gap ?? null);
     setError(null);
     setLoading(false);
   };
@@ -2904,6 +2978,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             oldestEntryId: historyCursorRef.current,
             hasMore: hasEarlierMessagesRef.current,
             turnsBefore: earlierTurnCountRef.current,
+            gap: historyGapRef.current,
             summaryTree: currentData.tree,
             ...(currentData.labels ? { labels: currentData.labels } : {}),
             thinkingLevel: currentData.context.thinkingLevel,
@@ -2958,7 +3033,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   return {
     // State
-    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
+    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, historyGap, streamingStore,
     agentRunning, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, canLinkMissingCwd, showReconnectNotice, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,
@@ -2986,7 +3061,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     addNotice,
     dismissNotice,
     setNoticePaused,
-    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, requestArgumentCompletions, loadAllModels, setActiveLeafId, setData, setMessages, loadContext,
+    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, requestArgumentCompletions, loadAllModels, setActiveLeafId, setData, setMessages, loadContext, loadGapPage,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
     // Subscriptions

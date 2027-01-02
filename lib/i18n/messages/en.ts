@@ -846,6 +846,7 @@ export const enMessages = {
   "chat.openWrittenFile": "Open {name}",
   "chat.copyWrittenFilePath": "Copy path of {name}",
   "chat.loadEarlier": "Scroll up to load earlier messages",
+  "chat.loadBetween": "Scroll to load the messages in between",
   "chat.entryLabel": "Label: {label}",
   "chat.scrollToLatest": "Scroll to latest",
   "chat.extensionRequest": "extension request",

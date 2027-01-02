@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { resolveSessionPath, openSessionManager, buildSessionContext, branchHolds } from "@/lib/session-reader";
+import { resolveSessionPath, openSessionReader, fullEntriesOf, buildSessionContext, branchHolds } from "@/lib/session-reader";
 import { getLiveRpcSession, getStartingSessionManager } from "@/lib/rpc-manager";
 import { attachTranscriptNotices, readSessionTranscriptNoticesOf } from "@/lib/transcript-notices-server";
 
@@ -18,8 +18,10 @@ export async function GET(
   const rawTail = Number(url.searchParams.get("tail"));
   const tail = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50;
   const before = url.searchParams.get("before") ?? undefined;
-  // `through` (a search hit) extends the page down to that entry, however far.
+  // `through` (a search hit) extends the page down to that entry, or far up gives a window around it.
   const through = url.searchParams.get("through") ?? undefined;
+  // `gapAfter` fills the gap such a window leaves above `before`: from `before` up, or with `down` from it.
+  const gapAfter = before ? url.searchParams.get("gapAfter") ?? undefined : undefined;
 
   try {
     const liveRpc = getLiveRpcSession(id);
@@ -30,7 +32,8 @@ export async function GET(
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const sm = liveRpc?.inner.sessionManager ?? startingSm ?? openSessionManager(filePath!);
+    // Without a wrapper, the file's view: the page's entries are read whole from their lines.
+    const sm = liveRpc?.inner.sessionManager ?? startingSm ?? await openSessionReader(filePath!);
     // `before` is the oldest entry already on the client; fetch its ancestors
     // only (excludeLeaf) so prepending the page does not duplicate `before`.
     const entries = sm.getEntries();
@@ -49,8 +52,11 @@ export async function GET(
       tail,
       excludeLeaf: Boolean(before),
       through,
+      gapAfter,
+      down: url.searchParams.has("down"),
       sessionId: id,
       getEntry,
+      fullEntries: (page) => fullEntriesOf(sm, page),
     }), transcriptNotices);
 
     return NextResponse.json({ context, tail, before: before ?? null, leafId: branchLeafId });

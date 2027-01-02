@@ -846,6 +846,7 @@ export const zhTWLocale: LocalePlugin = {
     "chat.openWrittenFile": "開啟 {name}",
     "chat.copyWrittenFilePath": "複製 {name} 的路徑",
     "chat.loadEarlier": "向上捲動以載入較早的訊息",
+    "chat.loadBetween": "捲動以載入中間的訊息",
     "chat.entryLabel": "標籤：{label}",
     "chat.scrollToLatest": "回到最新訊息",
     "chat.extensionRequest": "擴充功能請求",

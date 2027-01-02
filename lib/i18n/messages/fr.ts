@@ -846,6 +846,7 @@ export const frLocale: LocalePlugin = {
     "chat.openWrittenFile": "Ouvrir {name}",
     "chat.copyWrittenFilePath": "Copier le chemin de {name}",
     "chat.loadEarlier": "Faites défiler vers le haut pour charger les messages précédents",
+    "chat.loadBetween": "Faites défiler pour charger les messages intermédiaires",
     "chat.entryLabel": "Étiquette : {label}",
     "chat.scrollToLatest": "Aller aux plus récents",
     "chat.extensionRequest": "requête d'extension",
